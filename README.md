@@ -21,8 +21,8 @@ reservations rather than `-P`.
 | `-J replstr`     | `@@` in the script                       | `type create -- <script>`    |
 | `-n number`      | `-n <max-args>`                          | `type create`                |
 | `-s size`        | automatic, from `ARG_MAX`                | `backlogd`                   |
-| `-0`             | `-0`                                     | `task create`                |
-| `-L number`      | arity, derived from the script           | `task create`                |
+| `-0`             | `--null`                                 | `task create`                |
+| `-L number`      | `--arity=<k>`, arguments per task        | `type create`                |
 | `-t`             | `-t`, and the first line of every log    | `backlogd`                   |
 | `-P maxprocs`    | hardware reservations from `reserved`    | `backlogd`                   |
 | exit 126 / 127   | recorded as the task's exit code         | `task status`                |
@@ -61,15 +61,15 @@ argument list and executed directly, without a shell.
 `backlog type create` has a few optional parameters:
 
 ```
-backlog type create [--replace] [--priority=<priority>] [-n <max-args>] [--venv=<dir>] <name> <requirements> -- <script>
+backlog type create [--replace] [--priority=<priority>] [-n <max-args>] [--arity=<k>] [--venv=<dir>] <name> <requirements> -- <script>
 ```
 
-`-n` and `--venv` are described below.
+`-n`, `--arity`, and `--venv` are described below.
 
 Now we can submit tasks:
 
 ```bash
-backlog task create [--replace] [-0] <type> [<args...>]
+backlog task create [--null] <type> [<args...>]
 ```
 
 For our example:
@@ -153,9 +153,13 @@ separate arguments at that position, like `-J`:
 backlog type create -n 8 transcribe type=cuda,ram=10000 -- whisper @@ --output_format txt
 ```
 
-A type's *arity* is the highest `@N` its script uses, or one if it only uses
-`@@`. Arity decides how `backlog task create` splits input into tasks, and
-`@@` cannot be combined with `@2` or above.
+A type's *arity* is the number of arguments one task has. It decides how
+`backlog task create` splits input into tasks. By default it is the highest
+`@N` the script uses, or one if the script only uses `@@`. `--arity=<k>` sets
+it explicitly, which is how a script that only uses `@@` says its arguments
+come in pairs or triples; see [the pairs example](#example-input-and-output-pairs).
+`--arity` must be at least the highest `@N` used, and `@@` cannot be combined
+with `@2` or above.
 
 ## Submitting tasks
 
@@ -163,25 +167,74 @@ A type's *arity* is the highest `@N` its script uses, or one if it only uses
 into tasks by the type's arity, the way `xargs -n` chunks arguments into
 command lines. Arguments given on the command line are used as-is, already
 split by the shell. With no arguments, input is read from stdin, one argument
-per line. `-0` reads NUL-separated input instead, for use with `find -print0`:
+per line. `--null` reads NUL-separated input instead, like `xargs -0`, for
+use with `find -print0`:
 
 ```bash
-find audio -name '*.wav' -print0 | backlog task create -0 transcribe
+find audio -name '*.wav' -print0 | backlog task create --null transcribe
 ```
 
 For a type with arity two, such as `convert @1 @2`, every pair of inputs
 becomes one task. Leftover input that does not fill a task is an error, and
 nothing is submitted.
 
-## Task identity and `--replace`
+### Example: input and output pairs
 
-A task is identified by its type and its arguments. Submitting
-`transcribe audio/1.wav` twice refers to the same task. The second submission
-is rejected unless `--replace` is given, in which case the old task is deleted
-and a fresh pending task with a new UUID takes its place. A task that is
-currently `in_progress` cannot be replaced; cancel it or wait for it first.
+Say `upscale.py` takes source and destination paths in pairs, and like a
+good batch tool it loads its model once and exits non-zero if any pair
+failed:
 
-The same rule applies to types. `backlog type create` with an existing name is
+```
+Usage: upscale.py (<src_path> <dst_path>)...
+```
+
+One task is one pair, and a batch hands the worker several pairs in a row.
+That is `--arity=2` with `@@`:
+
+```bash
+backlog type create upscale type=cuda,ram=8000 --arity=2 -n 10 --venv ~/envs/upscale -- python upscale.py @@
+```
+
+`--arity=2` tells `task create` to take arguments two at a time, and `@@`
+lays the batch out flat, so ten tasks become
+`python upscale.py src1 dst1 src2 dst2 ... src10 dst10`. Submit pairs on the
+command line:
+
+```bash
+backlog task create upscale in/a.png out/a.png in/b.png out/b.png
+```
+
+or generate them. Each argument is one NUL-terminated field, so a pair is
+two fields:
+
+```bash
+for f in in/*.png; do printf '%s\0%s\0' "$f" "out/${f##*/}"; done \
+  | backlog task create --null upscale
+```
+
+An odd number of fields is an error and nothing is submitted. Status shows
+each task's pair:
+
+```
+backlog task status upscale
+5c1d0a7e  in/a.png out/a.png    success
+9e4f22b0  in/b.png out/b.png    pending
+```
+
+Without batching, the same worker is just `python upscale.py @1 @2`; the
+arity of two is then inferred from `@2` and `--arity` is not needed.
+
+## Task identity
+
+A task is identified only by its UUID. Backlog does not try to decide whether
+two submissions are "the same work": submitting `transcribe audio/1.wav`
+twice creates two tasks, and both run. Deduplicating would need a notion of
+identity that is wrong somewhere (is `a.wav` from two directories one file or
+two?), so the tool stays out of it. If you submitted something by mistake,
+`backlog task status` shows it and `backlog task cancel` or
+`backlog task clear` removes it.
+
+Type names are unique. `backlog type create` with an existing name is
 rejected unless `--replace` is given. Replacing a type updates its
 requirements, script, batch size, and virtual environment; pending tasks of
 that type run with the new definition.
@@ -207,6 +260,23 @@ the system's `ARG_MAX`; backlog applies that limit automatically.
 Each task keeps its own identity and row. The tasks in a batch share one
 reservation, one process, one log, and one exit code, so they succeed or fail
 together. The default is `-n 1`.
+
+**Batching only works if the worker honours Unix exit codes.** Backlog
+cannot see inside the process; the exit code is the only signal it has. A
+worker that is handed ten files must exit non-zero if any of them failed,
+otherwise the bad file is recorded as a success and nobody finds out. One
+poisonous file marks all ten tasks failed. That is the right outcome, and
+the retry path makes it cheap: `backlog task resubmit` runs resubmitted
+tasks one at a time, so the next pass isolates the bad file and the nine good
+ones succeed on their own. Pass `--batch` to resubmit if the whole batch
+failed for an unrelated reason, such as a driver crash, and you want them
+batched again.
+
+The `whisper` command line tool does not follow this rule. It catches a
+per-file error, prints `Skipping <file> due to ...`, carries on, and exits
+0. To batch it safely, wrap it in a script that checks each expected output
+exists and exits 1 if any is missing. For tools you cannot fix, use `-n 1`
+and accept the model reload per file.
 
 ## Working directory
 
@@ -236,7 +306,9 @@ Nothing sources an `activate` script and no shell is involved. Without
 
 Every finished task records how its process ended. Exit code 0 is `success`;
 anything else is `failure`. Status shows the exit code only for failures,
-since success implies zero. Backlog follows the `xargs` conventions for the
+since success implies zero. This is the whole contract between backlog and
+a worker: exit 0 means every input was handled, anything else means at least
+one was not. Workers that swallow errors and exit 0 defeat the tool. Backlog follows the `xargs` conventions for the
 cases where the command never really ran: a command that cannot be executed
 records exit 126, one that cannot be found records 127, and a process killed
 by a signal is shown as `signal=TERM` rather than an exit code.
@@ -252,7 +324,7 @@ share one log file.
 ### `backlog type create`
 
 ```
-backlog type create [--replace] [--priority=<priority>] [-n <max-args>] [--venv=<dir>] <name> <requirements> -- <script>
+backlog type create [--replace] [--priority=<priority>] [-n <max-args>] [--arity=<k>] [--venv=<dir>] <name> <requirements> -- <script>
 ```
 
 | Option / argument         | Meaning |
@@ -263,20 +335,21 @@ backlog type create [--replace] [--priority=<priority>] [-n <max-args>] [--venv=
 | `--replace`               | Overwrite an existing type of the same name. Without it, a duplicate name is an error. Pending tasks pick up the new definition. |
 | `--priority=<priority>`   | Integer, higher runs first. Default 0. Ties run in submission order. |
 | `-n <max-args>`           | Maximum tasks per invocation, like `xargs -n`. Default 1. Only useful with `@@`. See [Batching](#batching). |
+| `--arity=<k>`             | Arguments per task. Default: the highest `@N` in the script, or 1. Needed when a script uses only `@@` but takes its arguments in groups. See [Scripts and placeholders](#scripts-and-placeholders). |
 | `--venv=<dir>`            | Directory with `bin/python` to put on the child's `PATH`. See [Virtual environment](#virtual-environment). |
 
 ### `backlog task create`
 
 ```
-backlog task create [--replace] [-0] <type> [<args...>]
+backlog task create [--null] <type> [--] [<args...>]
 ```
 
 | Option / argument | Meaning |
 |-------------------|---------|
 | `<type>`          | The type to run. |
 | `<args...>`       | Task arguments. Chunked into tasks by the type's arity. If omitted, arguments are read from stdin, one per line. |
-| `-0`              | Read stdin as NUL-separated arguments, like `xargs -0`. For `find -print0`. |
-| `--replace`       | If a task with the same type and arguments already exists, delete it and submit afresh. Without it, a duplicate is an error and nothing is submitted. A running task cannot be replaced. |
+| `--null`          | Read stdin as NUL-separated arguments, like `xargs -0`. For `find -print0`. |
+| `--`              | Ends option parsing, so arguments that start with `-` can follow. |
 
 The submitter's current directory is recorded with every task.
 
@@ -302,12 +375,17 @@ are never cleared; cancel them first.
 ### `backlog task resubmit`
 
 ```
-backlog task resubmit [--failure|--cancelled] <type>
-backlog task resubmit <id>...
+backlog task resubmit [--failure|--cancelled] [--batch] <type>
+backlog task resubmit [--batch] <id>...
 ```
 
 Moves finished tasks back to `pending`, keeping their ids. With no state flag,
 both failed and cancelled tasks are resubmitted.
+
+Resubmitted tasks run one at a time, even if their type has `-n` greater
+than one, so a failed batch is pulled apart and the task that caused the
+failure is isolated. `--batch` resubmits them as ordinary tasks that may be
+batched again. Status shows a task that will run alone as `pending (solo)`.
 
 ### `backlog task cancel`
 
