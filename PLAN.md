@@ -72,6 +72,8 @@ backlog/
     model.py          State enum, Type and Task dataclasses, transitions
     constraints.py    adapter over reserved's parse_device_spec
     script.py         placeholder parsing, arity, substitution, ARG_MAX trimming
+    inputs.py         task create input: argv, stdin, -a, --null, --colsep, chunking
+    watch.py          submission watcher: progress lines, summary, exit code
     env.py            venv environment, PR_SET_PDEATHSIG preexec
     cli.py            `backlog` entry point (docopt)
     daemon.py         `backlogd` entry point (docopt) and the scheduler loop
@@ -85,6 +87,8 @@ backlog/
     test_script.py
     test_db.py
     test_cli.py
+    test_inputs.py
+    test_watch.py
     test_daemon.py         loop with a fake reservation layer
     test_integration.py    real reserved daemon, cpu-only config
 ```
@@ -135,16 +139,25 @@ CREATE TABLE IF NOT EXISTS types (
     name         TEXT PRIMARY KEY,
     requirements TEXT    NOT NULL,  -- raw DSL string, re-parsed by the daemon
     script       TEXT    NOT NULL,  -- JSON array of strings
-    arity        INTEGER NOT NULL,  -- --arity, or derived from the script
+    arity        INTEGER NOT NULL,  -- -N, or derived from the script
     priority     INTEGER NOT NULL DEFAULT 0,
-    max_args     INTEGER NOT NULL DEFAULT 1,
+    max_args     INTEGER,           -- -n: arguments per command line; NULL with -m
+    fill         INTEGER NOT NULL DEFAULT 0,  -- 1: -m, as many as fit ARG_MAX
     venv         TEXT,              -- absolute path or NULL
     created_at   TEXT    NOT NULL   -- ISO 8601 UTC
+);
+
+CREATE TABLE IF NOT EXISTS submissions (
+    id           TEXT PRIMARY KEY,   -- uuid4; the handle task create prints with --async
+    type         TEXT NOT NULL REFERENCES types(name),
+    cwd          TEXT NOT NULL,
+    created_at   TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS tasks (
     rowid            INTEGER PRIMARY KEY,          -- internal only
     id               TEXT    NOT NULL UNIQUE,      -- uuid4, hex with dashes; the only identity
+    submission       TEXT    NOT NULL REFERENCES submissions(id),
     type             TEXT    NOT NULL REFERENCES types(name),
     args             TEXT    NOT NULL,             -- JSON array of strings
     cwd              TEXT    NOT NULL,             -- absolute
@@ -163,6 +176,8 @@ CREATE TABLE IF NOT EXISTS tasks (
 
 CREATE INDEX IF NOT EXISTS tasks_queue
     ON tasks (state, priority DESC, rowid ASC);
+CREATE INDEX IF NOT EXISTS tasks_submission
+    ON tasks (submission);
 ```
 
 Notes on the schema:
@@ -174,6 +189,15 @@ Notes on the schema:
   identity, a question with no right answer. `args` is still stored as
   canonical JSON (`json.dumps(list, separators=(",", ":"), ensure_ascii=False)`)
   so it round-trips exactly.
+- **A submission is one `task create`.** It exists so a watcher has
+  something to attach to and so `--submission=<id>` can select exactly the
+  tasks one command made. It carries no state of its own; "finished" means
+  every task in it is in a terminal state. Clearing the last task of a
+  submission deletes the submission row.
+- **`max_args` and `fill`** carry `-n` and `-m`. Tasks per invocation is
+  `max_args // arity` when `max_args` is set, unbounded when `fill` is set,
+  and 1 when neither is (the default, `max_args = arity`, stored explicitly
+  so the daemon never has to special-case it).
 - **`priority` is copied onto the task** at submit time so the queue query is
   a single index scan with no join. `type create --replace` updates pending
   tasks' priority in the same transaction so the copy never goes stale.
@@ -257,18 +281,35 @@ is the only file that changes.
 
 ## 6. Scripts and placeholders (`script.py`)
 
+The placeholder language is GNU parallel's, with parallel's meanings. Users
+already know it, and it covers the derived-output-name case (`out/{/.}.txt`)
+that a bare positional scheme does not.
+
 ### 6.1 Grammar
 
-A script is `list[str]`. Within each element:
+A script is `list[str]`. A placeholder is `{` *selector* *modifier* `}`:
 
-- `@@` is the batch placeholder. It must be an entire element by itself; `@@`
-  embedded in a longer argument is an error, because it expands to zero or
-  more separate arguments and cannot be spliced into text.
-- `@1`..`@9` are positional placeholders and may appear anywhere in an
-  element, any number of times. `@10` is `@1` followed by the literal `0`,
-  matching the README's `@1..@9` range.
-- `@` followed by anything else is literal. There is no escape; a script that
-  needs a literal `@1` is out of scope for v1 and the help text says so.
+| Part      | Values | Meaning |
+|-----------|--------|---------|
+| selector  | empty, or an integer `1`..`99` | empty: the argument(s) of the invocation; `N`: the task's N-th argument |
+| modifier  | empty, `.`, `/`, `//`, `/.`  | none; strip extension; basename; dirname; basename without extension |
+
+So the full set is `{}`, `{.}`, `{/}`, `{//}`, `{/.}`, `{N}`, `{N.}`, `{N/}`,
+`{N//}`, `{N/.}`. Anything else in braces is literal, so `{}` is the only
+sequence a user cannot write literally in a script; parallel's `-I` for
+renaming it is out of scope for v1 and the help text says so.
+
+Modifier semantics follow parallel exactly:
+
+- `.` removes the last extension of the basename: `dir/a.tar.gz` becomes
+  `dir/a.tar`; `dir/a` is unchanged; a leading dot (`.bashrc`) is not an
+  extension.
+- `/` is `os.path.basename`.
+- `//` is `os.path.dirname`, or `.` when there is no directory part.
+- `/.` is basename then strip extension.
+
+A placeholder may appear anywhere inside an element, any number of times,
+subject to the batching rule in 6.3.
 
 ### 6.2 Arity
 
@@ -277,48 +318,66 @@ def inferred_arity(script: list[str]) -> int
 def resolve_arity(script: list[str], declared: int | None) -> int
 ```
 
-`inferred_arity` is the highest `N` in any `@N`, or 1 if the script only uses
-`@@`, or 1 if it uses neither (so a placeholder-free script still gets one
-argument per task and simply ignores it; this is what `xargs` does with a
-utility that takes no input).
+`inferred_arity` is the highest `N` in any `{N...}`, or 1 if the script uses
+only `{}` forms or no placeholders at all (a placeholder-free script still
+gets one argument per task and ignores it, as parallel does).
 
-`resolve_arity` returns `declared` when `--arity` was given, else the
-inferred value. The explicit form exists for workers whose arguments come in
-groups but whose script only uses `@@`: `upscale.py (<src> <dst>)...` is
-`--arity=2 -n 10 -- python upscale.py @@`, and `@@` then lays the batch out
-flat as `src1 dst1 src2 dst2 ...`, which is exactly the worker's grammar.
-Validation at type create:
+`resolve_arity` returns `declared` (`-N`) when given, else the inferred
+value. `-N` below the inferred arity is an error, since a positional would
+have nothing to refer to. `-N` exists for workers whose arguments come in
+groups but whose script only uses `{}`: `upscale.py (<src> <dst>)...` is
+`-N 2 -n 20 -- python upscale.py {}`, and `{}` lays the batch out flat as
+`src1 dst1 src2 dst2 ...`.
 
-- `--arity` below the inferred arity: error, a positional would be missing.
-- `--arity` less than 1: error.
-- `@@` together with `@2` or higher: error.
-- `@@` with `@1`: allowed. `@1` expands to the head task's first argument;
-  the help text says this is for things like a log name and not for work.
-- `max_args > 1` without `@@`: error, the extra tasks would be silently dropped.
+### 6.3 Batching rules
 
-### 6.3 Substitution
+`tasks_per_invocation(type)` is `max_args // arity` or unbounded with `-m`
+(section 4.1). Validation at type create:
 
-```python
-def render(script: list[str], head_args: list[str], batch_args: list[str]) -> list[str]
-```
+- `-n` not a multiple of the arity: error.
+- `-n` and `-m` together: error.
+- Batching (`tasks_per_invocation > 1` or `-m`) with any `{N...}`
+  placeholder: error. There is no single task for `{1}` to name. (parallel's
+  `-X` context replace would allow it; see section 13.)
+- Batching with a `{}`-form placeholder embedded in a longer element, such
+  as `pre-{}`: error. It expands to several arguments and cannot be spliced
+  into text. Standalone `{}`, `{.}`, `{/}`, `{//}`, `{/.}` are fine and
+  expand to one argument per input with the modifier applied to each.
+- Batching with no `{}` at all: error, the extra tasks would be dropped
+  silently.
 
-Walks the script; an element equal to `@@` is replaced by all of `batch_args`;
-any other element has each `@N` replaced by `head_args[N-1]`. A missing
-positional (`@3` with two args) is a type-create-time error caught by arity
-checking, and a runtime assertion in case the database was edited by hand.
-
-### 6.4 ARG_MAX trimming
+### 6.4 Substitution
 
 ```python
-def fit_batch(script, tasks, limit=os.sysconf("SC_ARG_MAX")) -> list[Task]
+def render(script: list[str], batch: list[list[str]]) -> list[str]
 ```
 
-Computes the byte length of the rendered argv plus environment the way the
-kernel counts it (sum of `len(arg) + 1`, plus env, plus pointer overhead) and
-drops tasks from the end of the candidate batch until it fits with a 20 KiB
-safety margin. Always keeps the head task; a head task that does not fit alone
-is a failure with exit code 126 and a log line explaining why, so it does not
-block the queue forever.
+`batch` is the argument lists of the tasks in the invocation, head first.
+Let `flat` be their concatenation. For each script element:
+
+- If the element is exactly a `{}`-form placeholder, emit one argument per
+  item of `flat`, with the modifier applied.
+- Otherwise replace every placeholder occurrence inside the element: `{N...}`
+  with `batch[0][N-1]` modified, and `{}`-forms with `flat[0]` modified
+  (the batching rules guarantee `len(flat) == 1` here).
+
+`render` is pure and total once validation has passed; a `{3}` with a
+two-argument task cannot reach it, and a runtime assertion covers a
+hand-edited database.
+
+### 6.5 ARG_MAX trimming
+
+```python
+def fit_batch(script, batch_args, limit=os.sysconf("SC_ARG_MAX")) -> int
+```
+
+Returns how many tasks of `batch_args` fit. It computes the byte length of
+the rendered argv plus environment the way the kernel counts it (sum of
+`len(arg) + 1`, plus env, plus pointer overhead) and drops tasks from the end
+until it fits with a 20 KiB safety margin. With `-m` this is what sets the
+batch size; with `-n` it only ever shrinks it. It always keeps the head task;
+a head task that does not fit alone is a failure with exit code 126 and a log
+line explaining why, so it does not block the queue forever.
 
 ## 7. The daemon (`daemon.py`, `runner.py`)
 
@@ -389,7 +448,7 @@ then, for the batch:
 SELECT * FROM tasks
 WHERE state = 'pending' AND type = ? AND cwd = ? AND rowid > ?
 ORDER BY priority DESC, rowid ASC
-LIMIT ?;          -- max_args - 1
+LIMIT ?;          -- tasks_per_invocation - 1, or no LIMIT with -m
 ```
 
 **Decision:** batch-mates must share the head's `priority` too, otherwise a
@@ -402,8 +461,8 @@ so a solo task is never swept into another head's batch. `solo` is set by
 `task resubmit` (8.2) and is how a failed batch gets pulled apart on retry:
 the ten members come back as ten single-task runs, the poisonous one fails
 alone, and the other nine succeed. It is cleared when the task is
-resubmitted again with `--batch`, and it has no effect on a type with
-`max_args = 1`.
+resubmitted again with `--batch`, and it has no effect on a type that does
+not batch.
 
 The reservation is acquired *before* the rows are marked `in_progress`, so a
 refusal leaves nothing to undo. After the reservation succeeds, claim with:
@@ -447,7 +506,7 @@ class Running:
 
 There is no reservation field. `runner.launch(type, batch, trace) -> Running`:
 
-1. `argv = script.render(type.script, batch[0].args, [a for t in batch for a in t.args])`.
+1. `argv = script.render(type.script, [t.args for t in batch])`.
 2. `base_env = env.for_venv(os.environ, type.venv) if type.venv else dict(os.environ)`.
 3. `with Reservation(f"backlog:{batch[0].id}", *constraints.parse(type.requirements)) as r:`
    - Open the log at a provisional name `<head id>.pending.log` and write
@@ -556,8 +615,11 @@ checked against docopt-ng 0.9.0 before writing this:
   `--weird` and `-x` as arguments. Without `--`, an argument that starts
   with `-` is a usage error, which is the right behaviour.
 - `-0` is not recognised as an option. docopt-ng parsed it as the `<type>`
-  positional. So the flag is `--null`, which is GNU xargs's long spelling of
-  `-0`. The README is updated to match.
+  positional. So the flag is `--null`, which is also parallel's long spelling
+  of `-0`.
+- Single-letter options with values (`-N 2`, `-n 20`, `-a file`) parse
+  wherever they appear relative to the positionals, so `type create name
+  reqs -N 2` and `type create -N 2 name reqs` are both fine.
 
 The `-- <script>` tail of `type create` is still split off before docopt
 sees it, the way `reserve` does, so a script that itself contains `--` or
@@ -573,15 +635,16 @@ positional could begin with a dash, `[--]` precedes it.
 backlog
 
 Usage:
-    backlog type create [--replace] [--priority=<p>] [-n <max>] [--arity=<k>] [--venv=<dir>] <name> <requirements>
+    backlog type create [--replace] [--priority=<p>] [-N <k>] [-n <k> | -m] [--venv=<dir>] <name> <requirements>
     backlog type list
     backlog type show <name>
-    backlog task create [--null] <type> [--] [<args>...]
-    backlog task status [--success|--failure|--pending|--in-progress|--cancelled] <type>
-    backlog task clear  [--success|--failure|--pending|--cancelled] <type>
-    backlog task resubmit [--failure|--cancelled] [--batch] <type>
+    backlog task create [--async] [--dry-run] [--null] [-a <file>] [--colsep=<regex>] <type> [--] [<args>...]
+    backlog task watch <submission>
+    backlog task status [--success|--failure|--pending|--in-progress|--cancelled] (<type> | --submission=<id>)
+    backlog task clear  [--success|--failure|--pending|--cancelled] (<type> | --submission=<id>)
+    backlog task resubmit [--failure|--cancelled] [--batch] (<type> | --submission=<id>)
     backlog task resubmit [--batch] <id>...
-    backlog task cancel [--pending|--in-progress] <type>
+    backlog task cancel [--pending|--in-progress] (<type> | --submission=<id>)
     backlog task cancel <id>...
     backlog task logs [--all] <id>
     backlog (-h | --help)
@@ -593,10 +656,16 @@ Options:
     --db=<path>         SQLite database [default: from BACKLOG_DB or the data dir].
     --replace           Replace an existing type instead of failing.
     --priority=<p>      Integer priority, higher first [default: 0].
-    -n <max>            Tasks per invocation, like xargs -n [default: 1].
-    --arity=<k>         Arguments per task [default: highest @N in the script, or 1].
+    -N <k>              Arguments per task [default: highest {N} in the script, or 1].
+    -n <k>              Maximum arguments per command line; a multiple of -N [default: -N].
+    -m                  As many tasks per command line as fit in ARG_MAX.
     --venv=<dir>        Directory containing bin/python for the script.
-    --null              Read NUL-separated arguments from stdin, like xargs -0.
+    --async             Print the submission id and exit instead of watching.
+    --dry-run           Print the tasks and command lines; write nothing.
+    --null              Read NUL-separated arguments.
+    -a <file>           Read arguments from <file> instead of stdin.
+    --colsep=<regex>    One task per input line, split into arguments by <regex>.
+    --submission=<id>   Select the tasks of one submission instead of a whole type.
     --all               Print every run's log, oldest first, not just the latest.
     --batch             Let resubmitted tasks be batched again instead of running alone.
 ```
@@ -609,16 +678,18 @@ Pre-splitting rule in `main`: if `sys.argv[1:3] == ["type", "create"]`, find
 the first `--`; everything before goes to docopt and everything after is the
 script, which must be non-empty. For every other command the whole argv goes
 to docopt, and `task create` reads `<args>` from the parse result, falling
-back to stdin when it is empty.
+back to `-a` or stdin when it is empty.
 
 ### 8.2 Command semantics
 
 **`type create`**
 
 1. `constraints.parse(requirements)` to validate.
-2. `script.resolve_arity(tail, args["--arity"])` and the validation in 6.2.
+2. `script.resolve_arity(tail, args["-N"])` and the batching validation in
+   6.2 and 6.3.
 3. `--venv`: `os.path.abspath`; require `<dir>/bin/python` to exist.
-4. `-n`: integer >= 1.
+4. `-n`: integer >= 1 and a multiple of the arity; default the arity. `-m`
+   sets `fill = 1` and `max_args = NULL`.
 5. Transaction: if the name exists and not `--replace`, exit 1 with
    `type 'x' exists; use --replace`. With `--replace`: `UPDATE types`, then
    `UPDATE tasks SET priority=? WHERE type=? AND state='pending'`.
@@ -626,23 +697,67 @@ back to stdin when it is empty.
 **`task create`**
 
 1. Load the type; unknown type is exit 1.
-2. Collect inputs: `<args>` if non-empty; otherwise stdin split on `\n`
-   (trailing newline tolerated, empty lines dropped) or on `\0` with
-   `--null`.
-3. Chunk by `type.arity`. A remainder is exit 1 with
-   `N inputs do not divide into tasks of M arguments` and no writes.
+2. Collect inputs (`inputs.py`): `<args>` if non-empty; otherwise the `-a`
+   file or stdin. Without `--colsep`, split on `\n` (trailing newline
+   tolerated, empty lines dropped) or on `\0` with `--null`, giving one
+   argument per record, then chunk by `type.arity`. With `--colsep`, each
+   record is one task and `re.split(regex, record)` gives its arguments;
+   a record whose column count differs from the arity is an error naming
+   the line.
+3. A chunking remainder is exit 1 with
+   `N inputs do not divide into tasks of M arguments` and no writes. This is
+   a deliberate departure from parallel, which would run the last job with
+   empty placeholders.
 4. `cwd = os.getcwd()`.
-5. One transaction for all tasks: insert each with a fresh `uuid4`,
-   `state = 'pending'`, and the type's current priority. Print
-   `<short id>  <args>` per task created.
+5. `--dry-run`: print each task as `<args>` and, below them, the command
+   line each invocation would run if the tasks were batched consecutively
+   (`render` on successive chunks of `tasks_per_invocation`), then exit 0
+   without touching the database. The daemon's real batching depends on
+   queue state, and the output says so in a trailing note.
+6. One transaction: insert a `submissions` row, then every task with a fresh
+   `uuid4`, `state = 'pending'`, the submission id, and the type's current
+   priority.
+7. `--async`: print the full submission UUID on its own line and exit 0.
+   Otherwise hand the submission to `watch.run` (below) and exit with its
+   code.
 
-There is no duplicate check. Two identical submissions are two tasks. The
-only all-or-nothing rule is the chunking remainder in step 3, so a glob that
-does not divide evenly submits nothing rather than most of the work.
+There is no duplicate check. Two identical submissions are two tasks.
+
+**`task watch`** (`watch.py`)
+
+`watch.run(db, submission_id, out) -> int`:
+
+1. Resolve the submission prefix (8.3, against `submissions`).
+2. `total` is the number of tasks in the submission. Keep a set of task ids
+   already reported.
+3. Loop: select the submission's tasks in a terminal state
+   (`success`, `failure`, `cancelled`) ordered by `finished_at`. For each
+   not yet reported, print
+   `[<done>/<total>] <short id>  <args>  <state>  [exit=N | signal=NAME]`
+   with `done` zero-padded to the width of `total`, and add it to the set.
+   If `done == total`, break. Otherwise `time.sleep(1)` and repeat.
+4. Print `<succeeded> succeeded, <failed> failed` where cancelled tasks
+   count as failed for the summary and the exit code, and return
+   `min(failed, 253)`, or 254 when more than 253 failed. This is parallel's
+   exit status convention.
+5. `KeyboardInterrupt` anywhere in the loop prints, to stderr,
+   `detached from <submission>; backlog task watch <short id> to reattach,
+   backlog task cancel --submission=<short id> to stop it`, and returns 130.
+
+Tasks that finished before the watcher attached are printed in the first
+pass, so a late watcher sees the whole picture. A resubmitted task leaves the
+terminal set and will be reported again when it finishes, with the counter
+unchanged (`done` counts distinct tasks). Watching is read-only; any number
+of watchers may run.
+
+**Decision:** the watcher polls sqlite once a second rather than being
+notified by the daemon. A hundred tasks finishing over an hour is a few
+thousand cheap indexed reads, and it keeps the daemon ignorant of watchers.
 
 **`task status`**
 
-Query by type and optional state, ordered by `priority DESC, rowid ASC` for
+Query by type or by submission (`--submission=<id>` resolves a prefix
+against `submissions`), and optional state, ordered by `priority DESC, rowid ASC` for
 pending and by `submitted_at` otherwise. Print through `format.table`:
 short id, args joined by a space (shell-quoted if they contain whitespace),
 state (`pending (solo)` when `solo = 1`), then `exit=N` or `signal=NAME` for
@@ -651,8 +766,9 @@ the list is empty; exit 1 if the type does not exist.
 
 **`task clear`**
 
-Delete matching rows that are not `in_progress`. Print each deleted row as
-status does. **Decision:** when a task is cleared, every log file for it is
+Delete matching rows (by type or submission) that are not `in_progress`.
+Print each deleted row as status does. When a submission loses its last
+task, delete the submission row. **Decision:** when a task is cleared, every log file for it is
 deleted: the one in its `log` column and, for a task that was ever a batch
 head or ran alone, every `logs/<id>.*.log`. A shared batch log is deleted
 only when no remaining row's `log` column names it.
@@ -671,7 +787,7 @@ is an error for that id, the rest still proceed, exit 1 if any failed.
 
 **`task cancel`**
 
-By type and state, or by ids. `pending` rows go straight to `cancelled` with
+By type or submission and state, or by ids. `pending` rows go straight to `cancelled` with
 `finished_at`. `in_progress` rows get `cancel_requested = 1` and the command
 prints `<id> cancel requested`. **Decision:** `cancel` does not wait for the
 daemon to confirm; `status` shows the change on the next pass.
@@ -685,7 +801,9 @@ never run has no log: print `no log yet` and exit 1.
 
 ### 8.3 Id prefixes
 
-`db.resolve_id(prefix)` runs `SELECT id FROM tasks WHERE id LIKE ? || '%'`.
+`db.resolve_id(table, prefix)` runs `SELECT id FROM <table> WHERE id LIKE ? || '%'`
+against `tasks` or `submissions`; the command decides which, so a task
+prefix is never confused with a submission prefix.
 Zero rows: `no task matches 'ab12'`. More than one: `'ab12' is ambiguous`
 listing the matches. Exact match wins if the prefix equals a full id. Minimum
 prefix length is 4 to avoid accidental matches on a single character.
@@ -698,13 +816,22 @@ prefix length is 4 to avoid accidental matches on a single character.
 | 1    | request refused: unknown type or id, running task, chunking remainder |
 | 2    | usage error (docopt) |
 | 3    | database locked for longer than the busy timeout |
+| 0..253, 254 | `task create` (without `--async`) and `task watch`: number of failed tasks, 254 meaning more than 253. parallel's convention. |
+| 130  | `task create` or `task watch` detached by `Ctrl-C` |
+
+The two ranges overlap at 1, 2, and 3. A `task create` that fails before
+submitting anything exits 1, 2, or 3 and prints why to stderr; one that
+submits and then watches exits with the failure count. The stderr text
+disambiguates, and scripts that care should use `--async` and `task watch`
+separately.
 
 ## 9. Output formatting (`format.py`)
 
 One function, `table(rows: list[list[str]]) -> str`, left-aligns columns to
 the widest cell with two spaces between. No colour, no unicode box drawing,
 so output pipes cleanly into `grep` and `awk`. Short ids are the first eight
-characters of the UUID.
+characters of the UUID. `progress(done, total)` renders the
+`[  7/100]` prefix the watcher uses, zero-padded to the width of `total`.
 
 ## 10. Service files (`deploy/`)
 
@@ -749,21 +876,35 @@ one-element list of whatever `parse_device_spec` returned; a bad string
 raises `ValueError` with the parser's message and nothing is printed to
 stderr. No test asserts anything about the grammar itself.
 
-**`test_script.py`**: inferred arity for each grammar case; `--arity`
-above, equal to, and below the inferred value; `render` with arity 2 and
-`@@` producing a flat pair list; `@@` in the middle, at
-the ends, with `@1`; the `@10` edge; rejection cases; `fit_batch` with a tiny
-limit; `render` with batch sizes 1 and 8.
+**`test_script.py`**: every placeholder form and modifier against
+parallel's documented examples (`dir/a.tar.gz` for `{.}`, `.bashrc` is not
+an extension, `{//}` of a bare name is `.`); inferred arity for each grammar
+case; `-N` above, equal to, and below the inferred value; each batching
+rule in 6.3 as a rejection case; `render` with arity 2 and `{}` producing a
+flat pair list; `render` with an embedded `{/.}` on a single task; `render`
+with standalone `{.}` on a batch of three; `fit_batch` with a tiny limit.
+
+**`test_inputs.py`**: argv, stdin lines, `--null`, `-a`, `--colsep` with
+tab and with a regex, wrong column count names the line, remainder error,
+trailing newline tolerated.
+
+**`test_watch.py`**: against a real temporary database with rows inserted
+directly. Already-finished tasks printed on first pass; a task finishing
+between polls is printed once; counter width; summary line; exit code 0,
+3, and 254; cancelled counts as failed; `KeyboardInterrupt` prints the
+detach message and returns 130.
 
 **`test_db.py`**: schema creation, every row of the transition table (legal
 and illegal), identical submissions produce distinct rows, prefix resolution,
 the claim query's rowcount check, `type create --replace` cascading priority.
 
 **`test_cli.py`**: drive `cli.main(argv)` with captured stdout; the
-pre-split rule for `type create`; the `--` form of `task create`; stdin and
-`--null` input; chunking remainder submits nothing; submitting the same
-glob twice yields twice the tasks; `cancel` on pending versus in_progress;
-`logs` before and after a run.
+pre-split rule for `type create`; the `--` form of `task create`;
+`--async` prints exactly one UUID; `--dry-run` writes nothing; chunking
+remainder submits nothing; submitting the same glob twice yields twice the
+tasks in two submissions; `--submission` selection on status, cancel,
+clear, and resubmit; `cancel` on pending versus in_progress; `logs` before
+and after a run; `type create -n 3 -N 2` rejected.
 
 **`test_daemon.py`**: the loop with a fake reservation context manager and
 fake `Popen` injected through a small `Backend` protocol
@@ -779,7 +920,7 @@ head's batch.
 
 **`test_integration.py`**, marked `slow`: start a real `reserved` on a
 temporary socket with the cpu-only example config, start `backlogd` as a
-subprocess against a temporary database, create a type `type=cpu,ram=64 -- sh -c 'echo @1; exit @1'`
+subprocess against a temporary database, create a type `type=cpu,ram=64 -- sh -c 'echo {}; exit {}'`
 and tasks `0 1 0`, wait for the queue to drain, assert two successes and
 one failure with `exit=1`, assert each log's first line is the command and
 that `reserve-status` shows only the `backlogd` sentinel once the queue is
@@ -795,28 +936,33 @@ Each milestone is mergeable on its own and ends with its tests green.
 1. **Skeleton.** `pyproject.toml`, `docopt-ng` fix in `requirements.txt`,
    `paths.py`, `db.py` with schema and connection, `model.py`,
    `constraints.py`, `format.py`. `backlog type create`, `type list`,
-   `type show`, `task create` (command-line args only), `task status`.
-   Tests: constraints, db, cli basics.
-2. **Script engine.** `script.py` complete: grammar, arity, render,
-   `fit_batch`. `type create` validates against it. Tests: script.
-3. **Daemon, single task.** `daemon.py` and `runner.py` with `-n 1` only:
-   lock, sweep, loop, reservation, popen, logs, exit codes, 126 and 127,
-   reap, shutdown. `task logs`. Tests: daemon with the fake backend, first
-   integration test.
-4. **Queue management.** `task clear`, `task resubmit`, `task cancel`
-   including the in-progress kill path and the batch-mate rule. Tests: cli
-   and daemon cancel scenarios.
-5. **Batching and venv.** `-n` greater than 1, `@@`, batch assembly,
-   `--venv`, `env.py`. Tests: batch scenarios, a venv integration case that
-   runs a script only present in a temporary venv's `bin`.
-6. **Stdin input and polish.** `--null` and line input to `task create`,
+   `type show`, `task create --async` (command-line args only),
+   `task status`. Tests: constraints, db, cli basics.
+2. **Script engine.** `script.py` complete: grammar, modifiers, arity,
+   batching rules, `render`, `fit_batch`. `type create` validates against
+   it. `task create --dry-run`. Tests: script.
+3. **Daemon, single task.** `daemon.py` and `runner.py` with one task per
+   invocation: lock, sentinel, sweep, loop, reservation, popen, logs, exit
+   codes, 126 and 127, reap, shutdown. `task logs`. Tests: daemon with the
+   fake backend, first integration test.
+4. **Watching.** `watch.py`, `task watch`, synchronous `task create`,
+   `Ctrl-C` detach, exit codes. Tests: watch.
+5. **Queue management.** `task clear`, `task resubmit`, `task cancel`
+   including the in-progress kill path and the batch-mate rule, and
+   `--submission` selection everywhere. Tests: cli and daemon cancel
+   scenarios.
+6. **Batching and venv.** `-n`, `-m`, `-N`, standalone `{}` expansion,
+   batch assembly, `--venv`, `env.py`. Tests: batch scenarios, a venv
+   integration case that runs a script only present in a temporary venv's
+   `bin`.
+7. **Input forms and polish.** stdin, `-a`, `--null`, `--colsep`,
    `backlogd -t`, `--version`, service files, README updates for `type list`
    and `type show`, INSTALL notes. Second integration test (reserved
    restart).
 
-Rough size: milestones 1 and 2 are a day each; 3 is the largest at two to
-three days because it carries the `reserved` integration and the process
-lifecycle; 4 through 6 are a day each.
+Rough size: milestones 1, 2, 4, and 7 are a day each; 3 is the largest at
+two to three days because it carries the `reserved` integration and the
+process lifecycle; 5 and 6 are a day or two each.
 
 ## 13. Open questions
 
@@ -833,3 +979,11 @@ relevant milestone.
    behaviour described in section 1.
 3. **Log retention.** `task clear` deletes logs (8.2). If logs should
    outlive their rows, drop that rule and add a `backlog logs prune` later.
+4. **Context replace (`-X`).** parallel's `-X` repeats an argument that
+   contains a placeholder once per input, so a batched pairs worker could
+   take `--in {1} --out {2}` per item instead of a flat list. The batching
+   rules in 6.3 forbid `{N}` under batching precisely because `-X` is not
+   there yet. Add it if a real worker needs it; the grammar does not change.
+5. **Watcher exit code overlap** (8.4). `task create` exits 1 both for "one
+   task failed" and for "refused before submitting". If that bites, give the
+   pre-submit errors a code above 254.
