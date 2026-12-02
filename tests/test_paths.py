@@ -12,12 +12,9 @@ def test_discovery_order(tmp_path, monkeypatch):
     monkeypatch.delenv("BACKLOG_HOME", raising=False)
     monkeypatch.delenv("BACKLOG_DB", raising=False)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
-    monkeypatch.setattr(paths, "SYSTEM_DIR", str(tmp_path / "system"))
-    assert paths.data_dir() == str(tmp_path / "xdg" / "backlog")  # no system install: per user
-    (tmp_path / "system").mkdir()
-    assert paths.data_dir() == str(tmp_path / "system")  # a system install wins...
+    assert paths.data_dir() == str(tmp_path / "xdg" / "backlog")  # the user's own
     monkeypatch.setenv("BACKLOG_HOME", str(tmp_path / "mine"))
-    assert paths.data_dir() == str(tmp_path / "mine")  # ...unless asked for a private queue
+    assert paths.data_dir() == str(tmp_path / "mine")  # unless told otherwise
     monkeypatch.setenv("BACKLOG_DB", str(tmp_path / "elsewhere.db"))
     assert paths.db_path() == str(tmp_path / "elsewhere.db")
     assert paths.db_path("/x/y.db") == "/x/y.db"
@@ -40,16 +37,12 @@ def test_private_install_is_0700(tmp_path):
 def test_socket_discovery_order(tmp_path, monkeypatch):
     monkeypatch.delenv("BACKLOG_SOCKET", raising=False)
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
-    monkeypatch.setattr(paths, "SYSTEM_SOCKET", str(tmp_path / "sys" / "backlogd.sock"))
     assert paths.socket_path() == str(tmp_path / "run" / "backlogd.sock")
-    (tmp_path / "sys").mkdir()
-    assert paths.socket_path() == str(tmp_path / "sys" / "backlogd.sock")
     monkeypatch.setenv("BACKLOG_SOCKET", "./b.sock")
     assert paths.socket_path() == "./b.sock"
     assert paths.socket_path("/x.sock") == "/x.sock"
     monkeypatch.delenv("BACKLOG_SOCKET")
     monkeypatch.delenv("XDG_RUNTIME_DIR")
-    (tmp_path / "sys").rmdir()
     assert paths.socket_path() == f"/tmp/backlogd-{os.getuid()}.sock"
 
 

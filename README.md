@@ -410,12 +410,9 @@ export PATH="$HOME/.local/share/backlog/venv/bin:$PATH"
 
 Run `backlogd` on the machine that runs `reserved`, pointed at the same
 `reserved` socket. The CLI never touches the database; it talks to `backlogd`
-over a Unix socket, found via `--socket`, else `BACKLOG_SOCKET`, else the
-machine-wide `/run/backlog/backlogd.sock` if it exists, else
-`$XDG_RUNTIME_DIR/backlogd.sock`. If a service-account socket exists on a
-multi-user host, set `BACKLOG_SOCKET` to your own per-user socket. Every
-`backlog` command needs the daemon running and exits 3 with `backlogd is not
-running` otherwise.
+over a Unix socket, found via `--socket`, else `BACKLOG_SOCKET`, else
+`$XDG_RUNTIME_DIR/backlogd.sock`. Every `backlog` command needs the daemon
+running and exits 3 with `backlogd is not running` otherwise.
 
 ## Command reference
 
@@ -578,7 +575,7 @@ backlogd [-t] [--db=<path>] [--listen=<path>] [--poll=<seconds>] [--socket=<path
 |--------------------------|---------|
 | `-t`                     | Echo each command line to stderr as it starts, like `parallel -t`. |
 | `--db=<path>`            | Path to the sqlite database. Defaults to `BACKLOG_DB`, else `BACKLOG_HOME/backlog.db`, else the data directory. Only the daemon opens it. |
-| `--listen=<path>`        | Socket the `backlog` CLI connects to. Defaults to `BACKLOG_SOCKET`, else the machine-wide or per-user runtime socket. |
+| `--listen=<path>`        | Socket the `backlog` CLI connects to. Defaults to `BACKLOG_SOCKET`, else `$XDG_RUNTIME_DIR/backlogd.sock`. |
 | `--poll=<seconds>`       | How often to retry a refused reservation and check for new tasks. Default 1. |
 | `--socket=<path>`        | The `reserved` socket, if it is not at the default location. |
 | `--kill-grace=<seconds>` | How long a task gets after SIGTERM before SIGKILL, on cancel or shutdown. Default 10. |

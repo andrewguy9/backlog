@@ -119,39 +119,30 @@ one environment variable.
 
 | Item     | Default                                   | Override |
 |----------|-------------------------------------------|----------|
-| data dir | `/var/lib/backlog` if it exists (machine-wide queue), else `$XDG_DATA_HOME/backlog` or `~/.local/share/backlog` | `BACKLOG_HOME` |
+| data dir | `$XDG_DATA_HOME/backlog`, normally `~/.local/share/backlog` | `BACKLOG_HOME` |
 | database | `<data dir>/backlog.db`                   | `--db` on `backlogd`, or `BACKLOG_DB` |
 | lock     | `<database>.lock`                         | derived from the database path |
 | logs     | `<directory of database>/logs/<task id>.<pid>.log` | derived from the database path |
-| socket   | `/run/backlog/backlogd.sock` if its directory exists, else `$XDG_RUNTIME_DIR/backlogd.sock`, else `/tmp/backlogd-<uid>.sock` | `--listen` on `backlogd`, `--socket` on `backlog`, or `BACKLOG_SOCKET` |
+| socket   | `$XDG_RUNTIME_DIR/backlogd.sock`, else `/tmp/backlogd-<uid>.sock` | `--listen` on `backlogd`, `--socket` on `backlog`, or `BACKLOG_SOCKET` |
 
 The database, lock and logs are the daemon's alone (8.0). The CLI knows only
 the socket.
 
 **Decision:** same per-user default on macOS and Linux. `~/Library/Application Support`
 would be the macOS convention, but one path is easier to document and the
-README already says "the backlog data directory". The machine-wide directory
-is `/usr/local/var/backlog` on macOS, for symmetry, though no macOS
-system-service recipe exists.
+README already says "the backlog data directory".
 
-**Decision: the machine-wide directory wins over the per-user one** when both
-could apply. A per-user database gets created by any CLI invocation, so if the
-per-user path were preferred, a user who ran `backlog` once before the shared
-install would silently keep submitting to a private queue no daemon drains.
-`BACKLOG_HOME` is the explicit opt-out for a private queue beside the shared
-one. This is the opposite of reserved's socket order (runtime dir, then
-system) and deliberately so.
+**Decision: one daemon per user, so one place to look.** There is no
+machine-wide location that wins over the per-user one; under the single-user
+policy (8.0) a daemon serves only the account it runs as, so a shared path
+would be a daemon nobody else could use. Anything else is explicit:
+`BACKLOG_HOME` or `BACKLOG_DB` for the data, `BACKLOG_SOCKET`, `--listen`
+or `--socket` for the socket.
 
-**Permissions** (`paths.ensure_dirs`): the data directory is created `0700`
-and the database `0600`, on every install, because only the daemon opens
-them. Existing modes are never changed. The socket is created `0660` with the
-daemon's primary group, which on the system install is `gpu-users`. The
-system unit runs with `UMask=0077`.
-
-**Scope** (user's rule): install `backlogd` so that it is accessible to all
-the services or users who need to coordinate to share the hardware. Priority
-is only scheduled across the tasks one daemon sees, so a multi-user box wants
-one queue. Section 10 and INSTALL.md.
+**Permissions** (`paths.ensure_dirs`, `server.Listener`): the data directory
+is created `0700`, the database `0600` and the socket `0600`, because only
+the daemon opens the first two and only its own user may connect to the
+third. Existing modes are never changed.
 
 ## 4. Data model
 
