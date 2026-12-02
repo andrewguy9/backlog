@@ -54,8 +54,8 @@ def test_resolve_id(conn):
     with pytest.raises(db.DbError, match="no task matches"):
         db.resolve_id(conn, "tasks", "zzzz")
     # Force an ambiguity.
-    conn.execute("UPDATE tasks SET id = 'aaaa-1' WHERE id=?", (ids[0],))
-    conn.execute("UPDATE tasks SET id = 'aaaa-2' WHERE id=?", (ids[1],))
+    conn.execute("UPDATE tasks SET id = 'aaaa-1' WHERE id = :id", {"id": ids[0]})
+    conn.execute("UPDATE tasks SET id = 'aaaa-2' WHERE id = :id", {"id": ids[1]})
     with pytest.raises(db.DbError, match="ambiguous"):
         db.resolve_id(conn, "tasks", "aaaa")
 

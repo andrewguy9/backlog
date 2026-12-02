@@ -80,19 +80,19 @@ class Stack:
             out.append((parts[1], parts[2]))
         return out
 
-    def db(self, sql, *params):
+    def db(self, sql, params=None):
         import sqlite3
 
         c = sqlite3.connect(self.root / "home" / "backlog.db")
         try:
-            rows = c.execute(sql, params).fetchall()
+            rows = c.execute(sql, params or {}).fetchall()
             c.commit()
         finally:
             c.close()
         return rows
 
     def signal_of(self, args):
-        (sig,) = self.db("SELECT signal FROM tasks WHERE args=?", json.dumps([args], separators=(",", ":")))[0]
+        (sig,) = self.db("SELECT signal FROM tasks WHERE args = :args", {"args": json.dumps([args], separators=(",", ":"))})[0]
         return sig
 
     def stop(self):

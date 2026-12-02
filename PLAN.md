@@ -234,6 +234,12 @@ Notes on the schema:
 Every write in `db.py` is one short transaction. The daemon never holds a
 transaction open across a `reserved` call or a `popen`.
 
+**Parameter binding.** Every statement binds with named placeholders
+(`:name`) from a dict, never `?` with a positional sequence, so each value
+is labelled at the call site and a column/value mismatch is visible. `IN`
+lists go through `db._in(name, values)`, which generates `:name0, :name1, ...`
+and the matching dict. `executemany` takes a list of dicts.
+
 ### 4.3 States and transitions
 
 ```python
