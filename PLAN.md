@@ -1022,18 +1022,31 @@ so output pipes cleanly into `grep` and `awk`. Short ids are the first eight
 characters of the UUID. `progress(done, total)` renders the
 `[  7/100]` prefix the watcher uses, zero-padded to the width of `total`.
 
-## 10. Service files (`deploy/`)
+## 10. Service files (`deploy/`) and INSTALL.md
 
-**systemd user unit** (`~/.config/systemd/user/backlogd.service`):
+The deployment story mirrors reserved's own: a checked-in systemd user unit, a
+script that renders the launchd plist with absolute paths, and an `INSTALL.md`
+with install, verify, upgrade and remove steps per platform. `backlogd` is
+per-user because it runs the user's commands; there is no system-service
+variant. It talks to either a per-user `reserved` (the default socket
+discovery finds `$XDG_RUNTIME_DIR/reserved.sock`) or the machine-wide one
+(`RESERVED_SOCKET=/var/run/reserved.sock` in the unit).
+
+**systemd user unit** (`deploy/systemd/user/backlogd.service`, installed to
+`~/.config/systemd/user/`):
 
 ```
 [Unit]
 Description=backlog task daemon
-After=reserved.service
-Requires=reserved.service
+Wants=reserved.socket
+After=reserved.socket
+StartLimitIntervalSec=0
 
 [Service]
-ExecStart=%h/.local/share/backlog/env/bin/backlogd
+Type=simple
+ExecStart="%h/.local/share/backlog/venv/bin/python" -m backlog.daemon
+#Environment=RESERVED_SOCKET=/var/run/reserved.sock
+#Environment=PATH=...
 Restart=on-failure
 RestartSec=5
 KillMode=mixed
@@ -1043,17 +1056,28 @@ TimeoutStopSec=30
 WantedBy=default.target
 ```
 
-`KillMode=mixed` sends `SIGTERM` to the daemon only, then `SIGKILL` to the
-whole cgroup after the timeout, which matches our shutdown sequence.
-`Restart=on-failure` restarts after the exit 1 we use for a `reserved`
-restart.
+`Wants=reserved.socket`, not `Requires=reserved.service`: the per-user
+reserved is socket-activated and its service may legitimately be inactive.
+`StartLimitIntervalSec=0` matters because `backlogd` exits 1 every time
+`reserved` goes away; with systemd's default rate limit, a `reserved` that
+takes longer than five retries to come back would leave `backlogd` parked in
+the failed state. `KillMode=mixed` sends `SIGTERM` to the daemon only, then
+`SIGKILL` to the whole cgroup after the timeout, which matches our shutdown
+sequence (7.7) with `--kill-grace` 10 and room to spare.
 
-**launchd agent** (`~/Library/LaunchAgents/com.backlog.backlogd.plist`):
-`KeepAlive` with `SuccessfulExit false`, `ThrottleInterval 5`,
-`ExitTimeOut 30`, `ProgramArguments` pointing at the venv's `backlogd`, and
-`EnvironmentVariables` carrying `RESERVED_SOCKET` if the operator set one.
-Note in INSTALL that launchd kills only the daemon, so the daemon's own
-shutdown handling is what cleans up children on macOS.
+**launchd agent**: `deploy/launchd/render_agent.py --venv DIR [--socket PATH] [--env K=V ...]`
+prints the plist to stdout with `ProgramArguments` of the venv's python and
+`-m backlog.daemon`, `RunAtLoad`, `KeepAlive {SuccessfulExit: false}`,
+`ThrottleInterval 5`, `ExitTimeOut 30`, stdout and stderr to
+`~/Library/Logs/backlogd.log`, and `EnvironmentVariables` carrying
+`RESERVED_SOCKET` and any `--env`. Rendering rather than shipping a static
+plist is what reserved does, and for the same reason: absolute paths and XML
+escaping for home directories with spaces or `&`. launchd signals only the
+daemon, so the daemon's own shutdown is what cleans up children on macOS.
+
+`tests/test_deploy.py` checks the renderer's output (paths, escaping, the
+`KeepAlive` shape, `plutil -lint` where available) and that the unit carries
+the three lines above that are easy to lose in an edit.
 
 ## 11. Tests
 

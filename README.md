@@ -397,19 +397,21 @@ run's log and `--all` prints every run. Tasks in a batch share one log file.
 ## Installation
 
 backlog is a Python package with three dependencies: `docopt-ng`, `reserved`
-and `parsemonad`. Install it into the same virtual environment as `reserved`:
+and `parsemonad`. `backlogd` is a per-user daemon, since it runs your commands
+in your directories with your environment. [INSTALL.md](INSTALL.md) has the
+full recipe for a Linux systemd user service and a macOS launchd agent, with
+verification, upgrade and removal steps. The short version:
 
 ```bash
-python -m venv env
-env/bin/pip install -r requirements.txt
-env/bin/pip install --no-deps -e .
+python3 -m venv ~/.local/share/backlog/venv
+~/.local/share/backlog/venv/bin/python -m pip install .
+export PATH="$HOME/.local/share/backlog/venv/bin:$PATH"
 ```
 
-That gives you `env/bin/backlog` and `env/bin/backlogd`. Run `backlogd` on
-the machine that runs `reserved`; `deploy/` has a systemd user unit and a
-launchd agent. The CLI and the daemon find each other through the database
-path: `BACKLOG_HOME` (default `~/.local/share/backlog`), `BACKLOG_DB`, or
-`--db` on either command.
+Run `backlogd` on the machine that runs `reserved`, pointed at the same
+socket. The CLI and the daemon find each other through the database path:
+`BACKLOG_HOME` (default `~/.local/share/backlog`), `BACKLOG_DB`, or `--db` on
+either command.
 
 ## Command reference
 
