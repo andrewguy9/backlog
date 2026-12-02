@@ -728,8 +728,8 @@ Options:
     --db=<path>         SQLite database [default: from BACKLOG_DB or the data dir].
     --replace           Replace an existing type instead of failing.
     --priority=<p>      Integer priority, higher first [default: 0].
-    -N <k>              Arguments per task [default: highest {N} in the script, or 1].
-    -n <k>              Maximum arguments per command line; a multiple of -N [default: -N].
+    -N <k>              Arguments per task. Defaults to the highest {N} in the script, or 1.
+    -n <k>              Maximum arguments per command line; a multiple of -N. Defaults to -N.
     -m                  As many tasks per command line as fit in ARG_MAX.
     --venv=<dir>        Directory containing bin/python for the script.
     --async             Print the submission id and exit instead of watching.
