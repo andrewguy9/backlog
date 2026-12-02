@@ -1,2 +1,3 @@
-docopt
+docopt-ng
 git+https://github.com/andrewguy9/Reserved.git
+git+https://github.com/andrewguy9/parsemonad.git
