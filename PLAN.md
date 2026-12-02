@@ -1120,13 +1120,18 @@ to `/etc/systemd/system/`): `User=backlog`, `Group=gpu-users`, `UMask=0077`,
 `Environment=RESERVED_SOCKET=/var/run/reserved.sock`. The database and logs
 are the daemon's alone; the socket is `0660 backlog:gpu-users`, so members of
 `gpu-users` may submit, and the daemon records each submitter's uid from the
-kernel (8.0). Every task runs as `backlog`. **The daemon must never be
-privileged**: it execs arbitrary command lines from that database, so root or
-`CAP_SETUID` in `backlogd` would hand root to every submitter. Whether and
-how tasks might run under the submitter's identity is an open decision (the
-candidates discussed: keep running as `backlog`; an unprivileged scheduler
-plus a per-user worker agent; a privileged launcher, which is ruled out). The
-recorded uid is what any of them keys on.
+kernel (8.0). Every task runs as `backlog`. How tasks might run under the
+submitter's identity is an **open decision** (BACKLOG.md section 2;
+PERMISSIONS.md frames the candidates as permission models for review). The
+constraint that is settled: anything that execs a task on behalf of a user
+must do so only for an authenticated submitter, because the daemon runs
+whatever is in the queue and any privilege it holds is otherwise handed to
+every submitter. The socket and peer credentials provide that authentication.
+The candidates are a dedicated account (today), the traditional Unix model
+of a privileged daemon or launcher that `setuid`s to the authenticated
+submitter (cron, at, PBS, slurmd), and a modern runner model of an
+unprivileged scheduler plus a per-user launcher agent (Slurm's controller,
+HTCondor). The recorded uid is what any of them keys on.
 
 **systemd user unit** (`deploy/systemd/user/backlogd.service`, installed to
 `~/.config/systemd/user/`):

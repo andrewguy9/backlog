@@ -27,10 +27,10 @@ claim. Membership of `gpu-users` is the trust boundary, as it is for
 `reserved`'s socket: today every member can see, cancel, clear and resubmit
 everyone's tasks, and every task runs as the `backlog` account. Task working
 directories and `--venv` directories must be readable by `backlog`, and the
-files a task writes belong to `backlog`. `backlogd` runs without privileges
-and must stay that way: it executes whatever is in the queue, so any power it
-held, root or a setuid capability, would belong to every submitter. How tasks
-might one day run under the submitter's own identity is an open decision; the
+files a task writes belong to `backlog`. In this release `backlogd` runs
+without privileges. Whether tasks should one day run under the submitter's
+own identity, and whether that is done by a privileged launcher in the cron
+tradition or by an unprivileged per-user agent, is an open decision; the
 recorded uid is what any such design will key on.
 
 ## Prerequisites and source
