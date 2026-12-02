@@ -1061,8 +1061,14 @@ to `/etc/systemd/system/`): `User=backlog`, `Group=gpu-users`, `UMask=0007`,
 `backlog`; members of `gpu-users` may submit. The trust model is the group,
 exactly as for reserved's socket and the docker group: the CLI writes the
 shared sqlite file directly, so nothing in the database is authenticated, and
-a run-as-submitter mode (root plus setuid per task) is deliberately not
-offered because any group member could then name any account. `submissions.user`
+a run-as-submitter mode is deliberately not offered. **The daemon must
+never be privileged**: it execs arbitrary command lines from that database,
+so root or `CAP_SETUID` in `backlogd` would hand root to every submitter.
+If per-user execution identity is ever wanted, the only acceptable shape is
+privilege separation: an unprivileged scheduler that execs nothing, plus a
+worker agent per user running as that user, receiving claimed batches and the
+lease fd over a Unix socket (`SCM_RIGHTS`) with callers authenticated by
+`SO_PEERCRED`. `submissions.user`
 records who submitted, for display only.
 
 **systemd user unit** (`deploy/systemd/user/backlogd.service`, installed to

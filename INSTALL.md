@@ -24,9 +24,12 @@ resubmit everyone's tasks, and every task runs as the `backlog` account. This
 is the same model as the `gpu-users` group for `reserved` or the `docker`
 group: membership is the trust boundary. Task working directories and
 `--venv` directories must be readable by `backlog`, and the files a task
-writes belong to `backlog` (group `gpu-users`). There is deliberately no
-run-as-the-submitter mode, because the database is not an authenticated
-channel and a group member could then name any account.
+writes belong to `backlog` (group `gpu-users`). `backlogd` runs without
+privileges and must stay that way: it executes whatever is in the queue, so
+any power it held, root or a setuid capability, would belong to every
+submitter. That is why there is no run-as-the-submitter mode. Per-user
+execution identity would need a separate unprivileged worker per user, not a
+privileged daemon.
 
 ## Prerequisites and source
 
