@@ -74,7 +74,7 @@ backlog/
     constraints.py    adapter over reserved's parse_device_spec
     script.py         script grammar (parsemonad), arity, hydration, ARG_MAX trimming
     inputs.py         task create input: argv, stdin, -a, --null, --colsep, chunking
-    watch.py          submission watcher: progress lines, summary, exit code
+    watch.py          submission or type watcher: progress lines, summary, exit code
     env.py            venv environment, PR_SET_PDEATHSIG preexec
     cli.py            `backlog` entry point (docopt)
     daemon.py         `backlogd` entry point (docopt) and the scheduler loop
@@ -710,7 +710,7 @@ Usage:
     backlog type list
     backlog type show <name>
     backlog task create [--async] [--dry-run] [--null] [-a <file>] [--colsep=<regex>] <type> [--] [<args>...]
-    backlog task watch <submission>
+    backlog task watch (<type> | --submission=<id>)
     backlog task status [--success|--failure|--pending|--in-progress|--cancelled] (<type> | --submission=<id>)
     backlog task clear  [--success|--failure|--pending|--cancelled] (<type> | --submission=<id>)
     backlog task resubmit [--failure|--cancelled] [--batch] (<type> | --submission=<id>)
@@ -718,6 +718,7 @@ Usage:
     backlog task cancel [--pending|--in-progress] (<type> | --submission=<id>)
     backlog task cancel <id>...
     backlog task logs [--all] <id>
+    backlog submission list [<type>]
     backlog (-h | --help)
     backlog --version
 
@@ -736,7 +737,8 @@ Options:
     --null              Read NUL-separated arguments.
     -a <file>           Read arguments from <file> instead of stdin.
     --colsep=<regex>    One task per input line, split into arguments by <regex>.
-    --submission=<id>   Select the tasks of one submission instead of a whole type.
+    -s <id>, --submission=<id>
+                        Select the tasks of one submission instead of a whole type.
     --all               Print every run's log, oldest first, not just the latest.
     --batch             Let resubmitted tasks be batched again instead of running alone.
 ```
@@ -796,30 +798,44 @@ There is no duplicate check. Two identical submissions are two tasks.
 
 **`task watch`** (`watch.py`)
 
-`watch.run(db, submission_id, out) -> int`:
+`watch.run(db, selector, out) -> int`, where `selector` is
+`Submission(id)` or `Type(name)`. The two differ only in which tasks are
+watched and what the total is.
 
-1. Resolve the submission prefix (8.3, against `submissions`).
-2. `total` is the number of tasks in the submission. Keep a set of task ids
-   already reported.
-3. Loop: select the submission's tasks in a terminal state
-   (`success`, `failure`, `cancelled`) ordered by `finished_at`. For each
-   not yet reported, print
+1. Resolve the selector: a submission prefix (8.3, against `submissions`),
+   or a type name that must exist.
+2. Build the watched set.
+   - Submission: every task of the submission. `total` is fixed.
+   - Type: every task of the type whose state is `pending` or `in_progress`
+     right now. If that set is empty, print `<type>: nothing pending` and
+     return 0. On every later pass, add any task of the type that is now
+     `pending` or `in_progress` and not yet in the set, so submissions that
+     arrive while watching are included and `total` grows.
+   Keep a set of task ids already reported.
+3. Loop: select the watched tasks in a terminal state (`success`,
+   `failure`, `cancelled`) ordered by `finished_at`. For each not yet
+   reported, print
    `[<done>/<total>] <short id>  <args>  <state>  [exit=N | signal=NAME]`
    with `done` zero-padded to the width of `total`, and add it to the set.
-   If `done == total`, break. Otherwise `time.sleep(1)` and repeat.
+   If `done == total`, break. Otherwise `time.sleep(1)` and repeat. For a
+   type, the width of the counter is recomputed when `total` grows.
 4. Print `<succeeded> succeeded, <failed> failed` where cancelled tasks
    count as failed for the summary and the exit code, and return
    `min(failed, 253)`, or 254 when more than 253 failed. This is parallel's
    exit status convention.
 5. `KeyboardInterrupt` anywhere in the loop prints, to stderr,
-   `detached from <submission>; backlog task watch <short id> to reattach,
-   backlog task cancel --submission=<short id> to stop it`, and returns 130.
+   `detached from <selector>; backlog task watch <reattach> to reattach,
+   backlog task cancel <cancel> to stop it`, where `<reattach>` and
+   `<cancel>` are `-s <short id>` for a submission and the type name for a
+   type, and returns 130.
 
-Tasks that finished before the watcher attached are printed in the first
-pass, so a late watcher sees the whole picture. A resubmitted task leaves the
-terminal set and will be reported again when it finishes, with the counter
-unchanged (`done` counts distinct tasks). Watching is read-only; any number
-of watchers may run.
+For a submission, tasks that finished before the watcher attached are printed
+in the first pass, so a late watcher sees the whole picture. For a type,
+finished history is deliberately not replayed: the type may hold thousands of
+old rows, and "watch" means "tell me when the queue is empty". A resubmitted
+task leaves the terminal set and will be reported again when it finishes,
+with the counter unchanged (`done` counts distinct tasks). Watching is
+read-only; any number of watchers may run.
 
 **Decision:** the watcher polls sqlite once a second rather than being
 notified by the daemon. A hundred tasks finishing over an hour is a few
@@ -869,6 +885,16 @@ Resolve the id and copy the file in its `log` column to stdout. With
 `--all`, glob `logs/<id>.*.log`, sort by file mtime, and print each with a
 `==> <name> <==` header, so every run of a task is visible. A task that has
 never run has no log: print `no log yet` and exit 1.
+
+**`submission list`**
+
+One query: `submissions` left-joined to `tasks`, grouped by submission,
+optionally filtered by type (which must exist, else exit 1), ordered by
+`created_at DESC`. Print through `format.table`: short id, type,
+`created_at` in local time as `YYYY-MM-DD HH:MM`, `<done>/<total>` where
+`done` counts terminal states, and `<failed> failed` where failed counts
+`failure` and `cancelled`. Exit 0 even when empty. Submissions with no
+remaining tasks never appear, because `task clear` deletes them.
 
 ### 8.3 Id prefixes
 
@@ -961,10 +987,12 @@ tab and with a regex, wrong column count names the line, remainder error,
 trailing newline tolerated.
 
 **`test_watch.py`**: against a real temporary database with rows inserted
-directly. Already-finished tasks printed on first pass; a task finishing
-between polls is printed once; counter width; summary line; exit code 0,
-3, and 254; cancelled counts as failed; `KeyboardInterrupt` prints the
-detach message and returns 130.
+directly. Submission: already-finished tasks printed on first pass; a task
+finishing between polls is printed once; counter width; summary line; exit
+code 0, 3, and 254; cancelled counts as failed; `KeyboardInterrupt` prints
+the detach message with `-s` and returns 130. Type: finished history is not
+replayed; a submission inserted between polls grows the total and the
+counter width; `nothing pending` exits 0; the detach message names the type.
 
 **`test_db.py`**: schema creation, every row of the transition table (legal
 and illegal), identical submissions produce distinct rows, prefix resolution,
@@ -974,9 +1002,11 @@ the claim query's rowcount check, `type create --replace` cascading priority.
 pre-split rule for `type create`; the `--` form of `task create`;
 `--async` prints exactly one UUID; `--dry-run` writes nothing; chunking
 remainder submits nothing; submitting the same glob twice yields twice the
-tasks in two submissions; `--submission` selection on status, cancel,
-clear, and resubmit; `cancel` on pending versus in_progress; `logs` before
-and after a run; `type create -n 3 -N 2` rejected.
+tasks in two submissions; `--submission` and `-s` selection on status, cancel,
+clear, resubmit, and watch; `submission list` with and without a type,
+newest first, counts, and a cleared submission gone; `cancel` on pending
+versus in_progress; `logs` before and after a run; `type create -n 3 -N 2`
+rejected.
 
 **`test_daemon.py`**: the loop with a fake reservation context manager and
 fake `Popen` injected through a small `Backend` protocol
@@ -1017,8 +1047,9 @@ Each milestone is mergeable on its own and ends with its tests green.
    invocation: lock, sentinel, sweep, loop, reservation, popen, logs, exit
    codes, 126 and 127, reap, shutdown. `task logs`. Tests: daemon with the
    fake backend, first integration test.
-4. **Watching.** `watch.py`, `task watch`, synchronous `task create`,
-   `Ctrl-C` detach, exit codes. Tests: watch.
+4. **Watching.** `watch.py`, `task watch` by submission and by type,
+   synchronous `task create`, `Ctrl-C` detach, exit codes,
+   `submission list`. Tests: watch.
 5. **Queue management.** `task clear`, `task resubmit`, `task cancel`
    including the in-progress kill path and the batch-mate rule, and
    `--submission` selection everywhere. Tests: cli and daemon cancel

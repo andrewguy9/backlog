@@ -98,7 +98,8 @@ backlog task create --async transcribe audio/*.wav
 ```
 
 That handle is a *submission*: the group of tasks one `task create` made.
-Reattach to it from any terminal with `backlog task watch 7d3e`, or look
+Reattach to it from any terminal with `backlog task watch -s 7d3e`, watch
+everything queued for the type with `backlog task watch transcribe`, or look
 without waiting:
 
 ```bash
@@ -220,10 +221,19 @@ exactly the tasks that command created. There are three ways to use it:
   number of failed tasks, like parallel.
 - **Fire and forget.** `task create --async` prints the submission id and
   exits 0 immediately.
-- **Check later.** `backlog task watch <submission>` attaches to a
+- **Check later.** `backlog task watch -s <submission>` attaches to a
   submission from any terminal and behaves exactly as the synchronous
   `task create` would have, including the exit code. Any number of watchers
   can attach at once; they only read.
+
+A watcher can also follow a whole type: `backlog task watch transcribe`
+reports every task of the type that is pending or running when it attaches,
+and any submitted while it watches, until the type's queue is empty. The
+total in the progress counter grows as work arrives. Use it when several
+submissions are in flight and you want to know when the machine is done.
+
+Lost a submission id? `backlog submission list [<type>]` prints every
+submission, newest first, with its type, creation time and progress.
 
 `Ctrl-C` in a watcher detaches. It never cancels work, because the daemon
 owns the processes and the watcher is only a reader. The watcher prints the
@@ -231,9 +241,9 @@ submission id and the `task cancel --submission` command to use if stopping
 the work was the intent. This is the other place backlog differs from
 parallel, where `Ctrl-C` kills the jobs.
 
-`--submission=<id>` is accepted wherever `<type>` selects tasks, so
-`task status`, `task cancel`, `task clear`, and `task resubmit` can all work
-on one submission.
+`--submission=<id>`, or `-s <id>` for short, is accepted wherever `<type>`
+selects tasks, so `task watch`, `task status`, `task cancel`, `task clear`,
+and `task resubmit` can all work on one submission or on a whole type.
 
 ### Example: input and output pairs
 
@@ -428,21 +438,26 @@ tasks. The submitter's current directory is recorded with every task.
 ### `backlog task watch`
 
 ```
-backlog task watch <submission>
+backlog task watch (<type> | --submission=<id>)
 ```
 
-Attaches to a submission and prints each task as it finishes:
+Attaches to a submission, or to a type, and prints each task as it finishes:
 
 ```
 [ 12/100] 3f9a1c2e  audio/12.wav   success
 [ 13/100] 8b07d4f1  audio/2.wav    failure  exit=1
 ```
 
-Tasks that already finished are printed first, so a watcher attached late
-sees the full picture. When every task has finished it prints
-`N succeeded, M failed` and exits with `M` (capped at 253; 254 means more).
-`Ctrl-C` detaches without affecting the tasks and prints how to reattach or
-cancel.
+With `--submission` (or `-s`), tasks that already finished are printed
+first, so a watcher attached late sees the full picture, and the total is
+the size of the submission. With a type, the watcher covers the type's
+pending and running tasks at the moment it attaches plus any submitted while
+it watches, so the total can grow; finished history is not replayed. A type
+with nothing queued prints `<type>: nothing pending` and exits 0.
+
+When every watched task has finished it prints `N succeeded, M failed` and
+exits with `M` (capped at 253; 254 means more). `Ctrl-C` detaches without
+affecting the tasks and prints how to reattach or cancel.
 
 ### `backlog task status`
 
@@ -498,6 +513,24 @@ backlog task logs [--all] <id>
 
 Prints the task's latest log: the command line that ran, then its stdout and
 stderr. `--all` prints every run's log, oldest first.
+
+### `backlog submission list`
+
+```
+backlog submission list [<type>]
+```
+
+Lists submissions, newest first, optionally for one type:
+
+```
+7d3e9b1a  transcribe  2026-12-02 14:03  98/100  1 failed
+a41c0f77  upscale     2026-12-02 13:50  40/40   0 failed
+```
+
+The columns are the short submission id, type, creation time, finished
+tasks over total, and the failed count (cancelled tasks count as failed).
+This is how to recover an id after `task create --async`. A submission
+disappears from the list once `task clear` has removed its last task.
 
 ### `backlogd`
 
