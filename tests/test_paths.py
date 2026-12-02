@@ -1,6 +1,7 @@
 """Data-dir discovery and the permissions of what gets created."""
 
 import os
+import re
 import sqlite3
 import stat
 
@@ -63,15 +64,21 @@ def test_ensure_dirs_leaves_existing_modes_alone(tmp_path):
 def test_schema_v1_migrates_to_current(tmp_path):
     dbp = str(tmp_path / "old.db")
     c = sqlite3.connect(dbp)
-    v1 = db.SCHEMA.replace("    user         TEXT NOT NULL DEFAULT '',\n", "").replace("    uid          INTEGER NOT NULL DEFAULT -1,\n", "")
-    assert "user" not in v1 and "uid" not in v1
+    v1 = re.sub(r"^\s+(uid|user)\s.*\n", "", db.SCHEMA, flags=re.M)  # no owner columns anywhere
+    assert "uid" not in v1 and "user" not in v1
     c.executescript(v1)
     c.execute("INSERT INTO meta VALUES ('schema_version', '1')")
     c.execute("INSERT INTO types VALUES ('t', 'type=cpu', '[\"true\"]', 1, 0, 1, 0, NULL, 'now')")
     c.execute("INSERT INTO submissions (id, type, cwd, created_at) VALUES ('s', 't', '/', 'now')")
+    c.execute(
+        "INSERT INTO tasks (id, submission, type, args, cwd, state, priority, submitted_at)"
+        " VALUES ('k', 's', 't', '[\"a\"]', '/', 'pending', 0, 'now')"
+    )
     c.commit()
     c.close()
     conn = db.open_db(dbp)
     assert conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == str(db.SCHEMA_VERSION)
     assert (db.get_submission(conn, "s").uid, db.get_submission(conn, "s").user) == (-1, "")
+    # rows from before owners existed have no owner, and so belong to nobody
+    assert db.get_type(conn, "t").uid == -1 and db.get_task(conn, "k").uid == -1
     conn.close()

@@ -118,8 +118,7 @@ class Shell:
                 # A database may contain submissions created under another
                 # daemon user (or legacy rows with uid=-1); never execute
                 # those with our identity.
-                owners = db.batch_submitter_uids(self.conn, list(batch))
-                if any(owners.get(task.rowid) != os.geteuid() for task in batch):
+                if any(task.uid != os.geteuid() for task in batch):
                     note = "submission uid does not match daemon uid; refusing to launch"
                     log = runner.spawn_log(self.dbpath, batch[0], [], note)
                     return [SpawnFailed(batch, 126, log)]

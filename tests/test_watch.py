@@ -1,4 +1,5 @@
 import io
+import os
 
 import pytest
 
@@ -6,6 +7,8 @@ from backlog import db, watch
 from backlog.store import LocalStore
 from backlog.model import BySubmission, ByType, State
 from tests.conftest import make_type
+
+ME = os.getuid()  # the watcher is a client; what it watches must be its own
 
 
 class Steps:
@@ -30,7 +33,7 @@ def finish(conn, task, state, code=None, sig=None):
 def test_submission_watch(conn):
     t = make_type()
     db.put_type(conn, t, False)
-    sid = db.create_submission(conn, t, "/a", [["a"], ["b"], ["c"]])
+    sid = db.create_submission(conn, t, "/a", [["a"], ["b"], ["c"]], uid=ME)
     a, b, c = db.tasks(conn, BySubmission(sid))
     finish(conn, a, State.SUCCESS, 0)
     out = io.StringIO()
@@ -47,7 +50,7 @@ def test_submission_watch(conn):
 def test_counter_width_and_exit_cap(conn):
     t = make_type()
     db.put_type(conn, t, False)
-    sid = db.create_submission(conn, t, "/a", [[str(i)] for i in range(300)])
+    sid = db.create_submission(conn, t, "/a", [[str(i)] for i in range(300)], uid=ME)
     for x in db.tasks(conn, BySubmission(sid)):
         finish(conn, x, State.FAILURE, 1)
     out = io.StringIO()
@@ -59,7 +62,7 @@ def test_counter_width_and_exit_cap(conn):
 def test_detach(conn):
     t = make_type()
     db.put_type(conn, t, False)
-    sid = db.create_submission(conn, t, "/a", [["a"]])
+    sid = db.create_submission(conn, t, "/a", [["a"]], uid=ME)
     err = io.StringIO()
 
     def interrupt(_):
@@ -74,16 +77,16 @@ def test_detach(conn):
 def test_type_watch_grows_and_skips_history(conn):
     t = make_type()
     db.put_type(conn, t, False)
-    old = db.create_submission(conn, t, "/a", [["old"]])
+    old = db.create_submission(conn, t, "/a", [["old"]], uid=ME)
     (o,) = db.tasks(conn, BySubmission(old))
     finish(conn, o, State.SUCCESS, 0)
-    s1 = db.create_submission(conn, t, "/a", [["a"]])
+    s1 = db.create_submission(conn, t, "/a", [["a"]], uid=ME)
     (a,) = db.tasks(conn, BySubmission(s1))
     out, err = io.StringIO(), io.StringIO()
     holder = {}
 
     def add_more():
-        sid = db.create_submission(conn, t, "/a", [[str(i)] for i in range(9)])
+        sid = db.create_submission(conn, t, "/a", [[str(i)] for i in range(9)], uid=ME)
         holder["new"] = db.tasks(conn, BySubmission(sid))
         finish(conn, a, State.SUCCESS, 0)
 
@@ -109,7 +112,7 @@ def test_type_watch_nothing_pending(conn):
 def test_type_watch_detach_message(conn):
     t = make_type()
     db.put_type(conn, t, False)
-    db.create_submission(conn, t, "/a", [["a"]])
+    db.create_submission(conn, t, "/a", [["a"]], uid=ME)
     err = io.StringIO()
 
     def interrupt(_):

@@ -81,14 +81,60 @@ def test_head_batch_and_claim(conn):
     assert all(x.state == State.IN_PROGRESS and x.pid == 123 for x in claimed)
 
 
-def test_batch_mates_keep_submission_uid_even_across_submissions(conn):
+def test_batch_mates_share_an_owner_even_across_submissions(conn):
     t = make_type("t", max_args=4)
     db.put_type(conn, t, False)
     db.create_submission(conn, t, "/a", [["head"]], uid=101)
     db.create_submission(conn, t, "/a", [["other"]], uid=202)
     db.create_submission(conn, t, "/a", [["same"]], uid=101)
     head = db.head(conn)
+    assert head.uid == 101
     assert [task.args for task in db.batch_mates(conn, head, None)] == [["same"]]
+
+
+def test_types_have_owners_and_a_name_is_not_shared_between_them(conn):
+    assert db.put_type(conn, make_type("t", uid=101), False) is False
+    assert db.get_type(conn, "t", uid=101).uid == 101
+    assert db.get_type(conn, "t", uid=202) is None
+    assert db.list_types(conn, uid=202) == [] and [x.name for x in db.list_types(conn, uid=101)] == ["t"]
+    with pytest.raises(db.DbError, match="another user"):
+        db.put_type(conn, make_type("t", uid=202), replace=True)
+    with pytest.raises(db.DbError, match="no type"):
+        db.require_type(conn, "t", uid=202)
+    # the owner's own replace still cascades priority, but only to the owner's pending rows
+    db.create_submission(conn, make_type("t", uid=101), "/a", [["mine"]], uid=101)
+    db.create_submission(conn, make_type("t", uid=101), "/a", [["theirs"]], uid=202)
+    db.put_type(conn, make_type("t", uid=101, priority=7), replace=True)
+    assert [x.priority for x in db.tasks(conn, ByType("t"))] == [7, 0]
+
+
+def test_scoped_queries_see_and_touch_only_the_owners_rows(conn):
+    t = make_type("t", uid=101)
+    db.put_type(conn, t, False)
+    mine = db.create_submission(conn, t, "/a", [["m1"], ["m2"]], uid=101)
+    theirs = db.create_submission(conn, t, "/a", [["t1"]], uid=202)
+    assert [x.args for x in db.tasks(conn, ByType("t"), uid=101)] == [["m1"], ["m2"]]
+    assert db.tasks(conn, BySubmission(theirs), uid=101) == []
+    assert db.get_submission(conn, theirs, uid=101) is None
+    assert [r["id"] for r in db.list_submissions(conn, uid=101)] == [mine]
+    with pytest.raises(db.DbError, match="no submission matches"):
+        db.resolve_id(conn, "submissions", theirs[:8], uid=101)
+    (foreign,) = db.tasks(conn, BySubmission(theirs))
+    assert db.get_task(conn, foreign.id, uid=101) is None
+    assert db.task_ids(conn, BySubmission(theirs), uid=101) == []
+    assert db.active_task_ids(conn, "t", uid=202) == [foreign.id]
+    # a forged victim naming another owner's row changes nothing
+    assert db.cancel_rows(conn, [foreign], uid=101) == ([], [])
+    assert db.get_task(conn, foreign.id).state == State.PENDING
+    db.try_claim(conn, [foreign], 1, "/l")
+    db.finish(conn, [(foreign, State.FAILURE, 1, None)])
+    with pytest.raises(db.DbError, match="changed state"):
+        db.resubmit_rows(conn, [db.get_task(conn, foreign.id)], batch=False, uid=101)
+    assert db.get_task(conn, foreign.id).state == State.FAILURE
+    assert db.clear(conn, ByType("t"), [State.FAILURE], uid=101) == []  # the failed row is not mine
+    assert db.get_task(conn, foreign.id) is not None
+    assert db.finished_tasks(conn, [foreign.id], uid=101) == []
+    assert [x.id for x in db.finished_tasks(conn, [foreign.id], uid=202)] == [foreign.id]
 
 
 def test_priority_and_solo_rules(conn):

@@ -32,9 +32,9 @@ def conn(dbpath):
 
 
 def make_type(name="t", script=("echo", "{}"), arity=1, max_args=None, fill=False, priority=0,
-              requirements="type=cpu", venv=None) -> Type:
+              requirements="type=cpu", venv=None, uid=-1) -> Type:
     return Type(name=name, requirements=requirements, script=list(script), arity=arity, priority=priority,
-                max_args=max_args if max_args is not None else arity, fill=fill, venv=venv, created_at=now())
+                max_args=max_args if max_args is not None else arity, fill=fill, venv=venv, created_at=now(), uid=uid)
 
 
 @pytest.fixture

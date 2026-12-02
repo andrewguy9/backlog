@@ -21,7 +21,7 @@ from backlog.model import (
     now,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS types (
     max_args     INTEGER,
     fill         INTEGER NOT NULL DEFAULT 0,
     venv         TEXT,
+    uid          INTEGER NOT NULL DEFAULT -1,
     created_at   TEXT    NOT NULL
 );
 CREATE TABLE IF NOT EXISTS submissions (
@@ -62,6 +63,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     log              TEXT,
     cancel_requested INTEGER NOT NULL DEFAULT 0,
     solo             INTEGER NOT NULL DEFAULT 0,
+    uid              INTEGER NOT NULL DEFAULT -1,
     submitted_at     TEXT    NOT NULL,
     started_at       TEXT,
     finished_at      TEXT
@@ -94,6 +96,10 @@ MIGRATIONS: dict[int, list[str]] = {
     1: [
         "ALTER TABLE submissions ADD COLUMN uid INTEGER NOT NULL DEFAULT -1",
         "ALTER TABLE submissions ADD COLUMN user TEXT NOT NULL DEFAULT ''",
+    ],
+    2: [
+        "ALTER TABLE types ADD COLUMN uid INTEGER NOT NULL DEFAULT -1",
+        "ALTER TABLE tasks ADD COLUMN uid INTEGER NOT NULL DEFAULT -1",
     ],
 }
 
@@ -138,44 +144,62 @@ def _in(name: str, values: Iterable) -> tuple[str, dict]:
     return "(" + ", ".join(f":{k}" for k in params) + ")", params
 
 
+def _owned(uid: int | None, table: str = "") -> tuple[str, dict]:
+    """``AND uid = :uid`` when a caller's view is scoped to one owner.
+
+    Every function the Store exposes takes `uid`; `store.LocalStore` always
+    passes the caller's. `None` is the daemon's own unscoped view, for the
+    scheduler (which judges ownership in the machine, not here) and for tests.
+    """
+    if uid is None:
+        return "", {}
+    return f" AND {table}uid = :uid", {"uid": uid}
+
+
 # ---------------------------------------------------------------- types
 
 
-def get_type(conn, name: str) -> Type | None:
-    r = conn.execute("SELECT * FROM types WHERE name = :name", {"name": name}).fetchone()
+def get_type(conn, name: str, uid: int | None = None) -> Type | None:
+    scope, more = _owned(uid)
+    r = conn.execute(f"SELECT * FROM types WHERE name = :name{scope}", {"name": name, **more}).fetchone()
     return Type.from_row(r) if r else None
 
 
-def require_type(conn, name: str) -> Type:
-    t = get_type(conn, name)
+def require_type(conn, name: str, uid: int | None = None) -> Type:
+    t = get_type(conn, name, uid)
     if t is None:
         raise DbError(f"no type named {name!r}")
     return t
 
 
-def list_types(conn) -> list[Type]:
-    return [Type.from_row(r) for r in conn.execute("SELECT * FROM types ORDER BY name")]
+def list_types(conn, uid: int | None = None) -> list[Type]:
+    scope, more = _owned(uid)
+    return [Type.from_row(r) for r in conn.execute(f"SELECT * FROM types WHERE 1=1{scope} ORDER BY name", more)]
 
 
 def put_type(conn, t: Type, replace: bool) -> bool:
-    """Insert or, with replace, update. Returns True if an existing type was replaced."""
+    """Insert or, with replace, update. Returns True if an existing type was replaced.
+    The owner is `t.uid`; a name another owner holds is refused outright."""
     with write(conn):
-        exists = conn.execute("SELECT 1 FROM types WHERE name = :name", {"name": t.name}).fetchone() is not None
+        row = conn.execute("SELECT uid FROM types WHERE name = :name", {"name": t.name}).fetchone()
+        exists = row is not None
+        if exists and row["uid"] != t.uid:
+            raise DbError(f"type {t.name!r} belongs to another user")
         if exists and not replace:
             raise DbError(f"type {t.name!r} exists; use --replace")
         conn.execute(
-            "INSERT OR REPLACE INTO types (name, requirements, script, arity, priority, max_args, fill, venv, created_at)"
-            " VALUES (:name, :requirements, :script, :arity, :priority, :max_args, :fill, :venv, :created_at)",
+            "INSERT OR REPLACE INTO types (name, requirements, script, arity, priority, max_args, fill, venv, uid, created_at)"
+            " VALUES (:name, :requirements, :script, :arity, :priority, :max_args, :fill, :venv, :uid, :created_at)",
             {
                 "name": t.name, "requirements": t.requirements, "script": dumps(t.script), "arity": t.arity,
                 "priority": t.priority, "max_args": t.max_args, "fill": int(t.fill), "venv": t.venv,
-                "created_at": t.created_at,
+                "uid": t.uid, "created_at": t.created_at,
             },
         )
         if exists:
             conn.execute(
-                "UPDATE tasks SET priority = :priority WHERE type = :type AND state = 'pending'",
-                {"priority": t.priority, "type": t.name},
+                "UPDATE tasks SET priority = :priority WHERE type = :type AND state = 'pending' AND uid = :uid",
+                {"priority": t.priority, "type": t.name, "uid": t.uid},
             )
         return exists
 
@@ -195,12 +219,12 @@ def create_submission(conn, t: Type, cwd: str, tasks: list[list[str]], *, uid: i
             {"id": sid, "type": t.name, "cwd": cwd, "uid": uid, "user": user, "created_at": ts},
         )
         conn.executemany(
-            "INSERT INTO tasks (id, submission, type, args, cwd, state, priority, submitted_at)"
-            " VALUES (:id, :submission, :type, :args, :cwd, :state, :priority, :submitted_at)",
+            "INSERT INTO tasks (id, submission, type, args, cwd, state, priority, uid, submitted_at)"
+            " VALUES (:id, :submission, :type, :args, :cwd, :state, :priority, :uid, :submitted_at)",
             [
                 {
                     "id": str(uuid.uuid4()), "submission": sid, "type": t.name, "args": dumps(args), "cwd": cwd,
-                    "state": str(State.PENDING), "priority": t.priority, "submitted_at": ts,
+                    "state": str(State.PENDING), "priority": t.priority, "uid": uid, "submitted_at": ts,
                 }
                 for args in tasks
             ],
@@ -208,26 +232,28 @@ def create_submission(conn, t: Type, cwd: str, tasks: list[list[str]], *, uid: i
     return sid
 
 
-def get_submission(conn, sid: str) -> Submission | None:
-    r = conn.execute("SELECT * FROM submissions WHERE id = :id", {"id": sid}).fetchone()
+def get_submission(conn, sid: str, uid: int | None = None) -> Submission | None:
+    scope, more = _owned(uid)
+    r = conn.execute(f"SELECT * FROM submissions WHERE id = :id{scope}", {"id": sid, **more}).fetchone()
     return Submission(r["id"], r["type"], r["cwd"], r["created_at"], r["uid"], r["user"]) if r else None
 
 
-def list_submissions(conn, type_name: str | None = None) -> list[sqlite3.Row]:
+def list_submissions(conn, type_name: str | None = None, uid: int | None = None) -> list[sqlite3.Row]:
     """Rows: id, type, uid, user, created_at, total, done, failed. Newest first."""
-    sql = """
+    scope, params = _owned(uid, "s.")
+    sql = f"""
         SELECT s.id, s.type, s.uid, s.user, s.created_at,
                COUNT(t.rowid) AS total,
                SUM(t.state IN ('success','failure','cancelled')) AS done,
                SUM(t.state IN ('failure','cancelled')) AS failed
         FROM submissions s LEFT JOIN tasks t ON t.submission = s.id
-        {where}
+        WHERE 1=1{scope} {{type}}
         GROUP BY s.id HAVING total > 0
         ORDER BY s.created_at DESC, s.rowid DESC
     """
     if type_name is None:
-        return conn.execute(sql.format(where="")).fetchall()
-    return conn.execute(sql.format(where="WHERE s.type = :type"), {"type": type_name}).fetchall()
+        return conn.execute(sql.format(type=""), params).fetchall()
+    return conn.execute(sql.format(type="AND s.type = :type"), {"type": type_name, **params}).fetchall()
 
 
 def _delete_empty_submissions(conn) -> None:
@@ -237,12 +263,13 @@ def _delete_empty_submissions(conn) -> None:
 # ---------------------------------------------------------------- ids
 
 
-def resolve_id(conn, table: str, prefix: str) -> str:
+def resolve_id(conn, table: str, prefix: str, uid: int | None = None) -> str:
     assert table in ("tasks", "submissions")
     noun = "task" if table == "tasks" else "submission"
     if len(prefix) < MIN_PREFIX:
         raise DbError(f"{noun} id prefix {prefix!r} is too short; give at least {MIN_PREFIX} characters")
-    rows = [r["id"] for r in conn.execute(f"SELECT id FROM {table} WHERE id LIKE :prefix || '%'", {"prefix": prefix})]
+    scope, more = _owned(uid)
+    rows = [r["id"] for r in conn.execute(f"SELECT id FROM {table} WHERE id LIKE :prefix || '%'{scope}", {"prefix": prefix, **more})]
     if prefix in rows:
         return prefix
     if not rows:
@@ -252,19 +279,22 @@ def resolve_id(conn, table: str, prefix: str) -> str:
     return rows[0]
 
 
-def resolve_selector(conn, selector: Selector) -> Selector:
+def resolve_selector(conn, selector: Selector, uid: int | None = None) -> Selector:
     """Check a type exists or expand a submission prefix."""
     if isinstance(selector, ByType):
-        require_type(conn, selector.name)
+        require_type(conn, selector.name, uid)
         return selector
-    return BySubmission(resolve_id(conn, "submissions", selector.id))
+    return BySubmission(resolve_id(conn, "submissions", selector.id, uid))
 
 
 # ---------------------------------------------------------------- tasks
 
 
-def _where(selector: Selector, states: Iterable[State] | None) -> tuple[str, dict]:
+def _where(selector: Selector, states: Iterable[State] | None, uid: int | None = None) -> tuple[str, dict]:
     clauses, params = [], {}
+    if uid is not None:
+        clauses.append("uid = :uid")
+        params["uid"] = uid
     if isinstance(selector, ByType):
         clauses.append("type = :type")
         params["type"] = selector.name
@@ -278,8 +308,8 @@ def _where(selector: Selector, states: Iterable[State] | None) -> tuple[str, dic
     return " AND ".join(clauses), params
 
 
-def tasks(conn, selector: Selector, states: Iterable[State] | None = None) -> list[Task]:
-    where, params = _where(selector, states)
+def tasks(conn, selector: Selector, states: Iterable[State] | None = None, uid: int | None = None) -> list[Task]:
+    where, params = _where(selector, states, uid)
     rows = conn.execute(
         f"SELECT * FROM tasks WHERE {where} ORDER BY rowid ASC",
         params,
@@ -287,8 +317,9 @@ def tasks(conn, selector: Selector, states: Iterable[State] | None = None) -> li
     return [Task.from_row(r) for r in rows]
 
 
-def get_task(conn, task_id: str) -> Task | None:
-    r = conn.execute("SELECT * FROM tasks WHERE id = :id", {"id": task_id}).fetchone()
+def get_task(conn, task_id: str, uid: int | None = None) -> Task | None:
+    scope, more = _owned(uid)
+    r = conn.execute(f"SELECT * FROM tasks WHERE id = :id{scope}", {"id": task_id, **more}).fetchone()
     return Task.from_row(r) if r else None
 
 
@@ -300,47 +331,50 @@ def tasks_by_rowid(conn, rowids: Iterable[int]) -> list[Task]:
     return [Task.from_row(r) for r in conn.execute(f"SELECT * FROM tasks WHERE rowid IN {q} ORDER BY rowid", params)]
 
 
-def finished_tasks(conn, ids: Iterable[str]) -> list[Task]:
+def finished_tasks(conn, ids: Iterable[str], uid: int | None = None) -> list[Task]:
     """The given tasks that are in a terminal state, ordered by finished_at."""
     ids = list(ids)
     out: list[Task] = []
+    scope, more = _owned(uid)
     for i in range(0, len(ids), 500):
         part = ids[i : i + 500]
         q, params = _in("id", part)
         out.extend(
             Task.from_row(r)
             for r in conn.execute(
-                f"SELECT * FROM tasks WHERE id IN {q} AND state IN ('success','failure','cancelled')", params
+                f"SELECT * FROM tasks WHERE id IN {q} AND state IN ('success','failure','cancelled'){scope}",
+                {**params, **more},
             )
         )
     out.sort(key=lambda t: (t.finished_at or "", t.rowid))
     return out
 
 
-def active_task_ids(conn, type_name: str) -> list[str]:
+def active_task_ids(conn, type_name: str, uid: int | None = None) -> list[str]:
+    scope, more = _owned(uid)
     return [
         r["id"]
         for r in conn.execute(
-            "SELECT id FROM tasks WHERE type = :type AND state IN ('pending','in_progress') ORDER BY rowid",
-            {"type": type_name},
+            f"SELECT id FROM tasks WHERE type = :type AND state IN ('pending','in_progress'){scope} ORDER BY rowid",
+            {"type": type_name, **more},
         )
     ]
 
 
-def task_ids(conn, selector: Selector) -> list[str]:
-    where, params = _where(selector, None)
+def task_ids(conn, selector: Selector, uid: int | None = None) -> list[str]:
+    where, params = _where(selector, None, uid)
     return [r["id"] for r in conn.execute(f"SELECT id FROM tasks WHERE {where} ORDER BY rowid", params)]
 
 
 # ---------------------------------------------------------------- CLI mutations
 
 
-def clear(conn, selector: Selector, states: Iterable[State] | None) -> list[Task]:
+def clear(conn, selector: Selector, states: Iterable[State] | None, uid: int | None = None) -> list[Task]:
     """Delete matching rows that are not in_progress. Returns what was deleted."""
     allowed = [s for s in State if s != State.IN_PROGRESS]
     states = [s for s in (states or allowed) if s != State.IN_PROGRESS]
     with write(conn):
-        victims = tasks(conn, selector, states)
+        victims = tasks(conn, selector, states, uid)
         if victims:
             q, params = _in("rowid", (t.rowid for t in victims))
             conn.execute(f"DELETE FROM tasks WHERE rowid IN {q}", params)
@@ -356,51 +390,61 @@ def logs_in_use(conn, paths: Iterable[str]) -> set[str]:
     return {r["log"] for r in conn.execute(f"SELECT log FROM tasks WHERE log IN {q}", params)}
 
 
-def resubmit_rows(conn, victims: list[Task], batch: bool) -> None:
-    """failure/cancelled -> pending. Caller has selected the rows."""
+def resubmit_rows(conn, victims: list[Task], batch: bool, uid: int | None = None) -> None:
+    """failure/cancelled -> pending. The caller selected the rows; the rows it
+    names are only touched if they are in the state it saw and, when scoped,
+    its own."""
     for t in victims:
         check_transition(t.state, State.PENDING)
+    scope, more = _owned(uid)
     with write(conn):
         for t in victims:
             n = conn.execute(
                 "UPDATE tasks SET state='pending', exit_code=NULL, signal=NULL, pid=NULL, started_at=NULL,"
-                " finished_at=NULL, cancel_requested=0, solo = :solo WHERE rowid = :rowid AND state = :state",
-                {"solo": 0 if batch else 1, "rowid": t.rowid, "state": str(t.state)},
+                f" finished_at=NULL, cancel_requested=0, solo = :solo WHERE rowid = :rowid AND state = :state{scope}",
+                {"solo": 0 if batch else 1, "rowid": t.rowid, "state": str(t.state), **more},
             ).rowcount
             if n != 1:
                 raise DbError(f"task {t.id[:8]} changed state while resubmitting")
 
 
-def resubmit(conn, selector: Selector, states: Iterable[State] | None, batch: bool) -> list[Task]:
+def resubmit(conn, selector: Selector, states: Iterable[State] | None, batch: bool, uid: int | None = None) -> list[Task]:
     states = list(states or [State.FAILURE, State.CANCELLED])
-    victims = tasks(conn, selector, states)
-    resubmit_rows(conn, victims, batch)
+    victims = tasks(conn, selector, states, uid)
+    resubmit_rows(conn, victims, batch, uid)
     return victims
 
 
-def cancel_rows(conn, victims: list[Task]) -> tuple[list[Task], list[Task]]:
-    """pending -> cancelled; in_progress -> cancel_requested. Returns (cancelled, requested)."""
+def cancel_rows(conn, victims: list[Task], uid: int | None = None) -> tuple[list[Task], list[Task]]:
+    """pending -> cancelled; in_progress -> cancel_requested. Returns (cancelled, requested).
+    A row the caller names but does not own, when scoped, is left alone."""
     cancelled, requested = [], []
     ts = now()
+    scope, more = _owned(uid)
     with write(conn):
         for t in victims:
             if t.state == State.PENDING:
-                conn.execute(
-                    "UPDATE tasks SET state='cancelled', finished_at = :finished_at WHERE rowid = :rowid AND state='pending'",
-                    {"finished_at": ts, "rowid": t.rowid},
-                )
-                cancelled.append(t)
+                n = conn.execute(
+                    f"UPDATE tasks SET state='cancelled', finished_at = :finished_at WHERE rowid = :rowid AND state='pending'{scope}",
+                    {"finished_at": ts, "rowid": t.rowid, **more},
+                ).rowcount
+                if n:
+                    cancelled.append(t)
             elif t.state == State.IN_PROGRESS:
-                conn.execute("UPDATE tasks SET cancel_requested=1 WHERE rowid = :rowid", {"rowid": t.rowid})
-                requested.append(t)
+                n = conn.execute(
+                    f"UPDATE tasks SET cancel_requested=1 WHERE rowid = :rowid AND state='in_progress'{scope}",
+                    {"rowid": t.rowid, **more},
+                ).rowcount
+                if n:
+                    requested.append(t)
             else:
                 raise DbError(f"task {t.id[:8]} is {t.state}; only pending or in_progress tasks can be cancelled")
     return cancelled, requested
 
 
-def cancel(conn, selector: Selector, states: Iterable[State] | None) -> tuple[list[Task], list[Task]]:
+def cancel(conn, selector: Selector, states: Iterable[State] | None, uid: int | None = None) -> tuple[list[Task], list[Task]]:
     states = list(states or [State.PENDING, State.IN_PROGRESS])
-    return cancel_rows(conn, tasks(conn, selector, states))
+    return cancel_rows(conn, tasks(conn, selector, states, uid), uid)
 
 
 # ---------------------------------------------------------------- daemon
@@ -412,31 +456,20 @@ def head(conn) -> Task | None:
 
 
 def batch_mates(conn, head_task: Task, limit: int | None) -> list[Task]:
-    """Pending tasks of the same submitter that may share an invocation (7.4)."""
+    """Pending tasks that may share the head's invocation (7.4): same type,
+    cwd, priority and owner. One process has one identity, so a batch does."""
     if head_task.solo or limit == 0:
         return []
     sql = (
-        "SELECT t.* FROM tasks AS t JOIN submissions AS s ON s.id = t.submission"
-        " WHERE t.state='pending' AND t.type = :type AND t.cwd = :cwd AND t.priority = :priority"
-        " AND s.uid = (SELECT uid FROM submissions WHERE id = :submission)"
-        " AND t.solo=0 AND t.rowid > :rowid ORDER BY t.rowid ASC"
+        "SELECT * FROM tasks WHERE state='pending' AND type = :type AND cwd = :cwd AND priority = :priority"
+        " AND uid = :uid AND solo=0 AND rowid > :rowid ORDER BY rowid ASC"
     )
     params = {"type": head_task.type, "cwd": head_task.cwd, "priority": head_task.priority,
-              "submission": head_task.submission, "rowid": head_task.rowid}
+              "uid": head_task.uid, "rowid": head_task.rowid}
     if limit is not None:
         sql += " LIMIT :limit"
         params["limit"] = limit
     return [Task.from_row(r) for r in conn.execute(sql, params)]
-
-
-def batch_submitter_uids(conn, batch: list[Task]) -> dict[int, int]:
-    """Get each task's owner from its submission immediately before launch."""
-    q, params = _in("rowid", (t.rowid for t in batch))
-    rows = conn.execute(
-        "SELECT t.rowid, s.uid FROM tasks AS t JOIN submissions AS s ON s.id = t.submission"
-        f" WHERE t.rowid IN {q} AND t.state='pending'", params,
-    )
-    return {row["rowid"]: row["uid"] for row in rows}
 
 
 def claim(conn, batch: list[Task], pid: int, log: str) -> bool:
