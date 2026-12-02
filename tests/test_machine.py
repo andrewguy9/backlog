@@ -298,6 +298,15 @@ def test_launched_after_stop_is_claimed_then_terminated():
 # ------------------------------------------------------- pure helpers alone
 
 
+def test_mates_limit_is_one_batch():
+    assert m.mates_limit(None, None) == 0
+    assert m.mates_limit(task(), None) == 0
+    assert m.mates_limit(task(solo=True), T) == 0
+    assert m.mates_limit(task(), make_type("t", script=("echo", "{}"))) == 0  # -n 1: nothing to read
+    assert m.mates_limit(task(), T) == 2  # max_args 3
+    assert m.mates_limit(task(), make_type("t", script=("echo", "{}"), fill=True)) == -1
+
+
 def test_select_batch_respects_solo_via_view():
     """The view carries no mates for a solo head; select_batch trusts it."""
     h = task(solo=True)

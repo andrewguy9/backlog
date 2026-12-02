@@ -159,7 +159,7 @@ class View:
 
     head: Task | None = None
     head_type: Type | None = None
-    mates: Batch = ()  # pending rows that may share the head's invocation, rowid order, unlimited
+    mates: Batch = ()  # pending rows that may share the head's invocation, rowid order, mates_limit() of them
     cancel_requested: frozenset[int] = frozenset()  # rowids of in_progress rows with a cancel pending
     rows: Mapping[int, Task] = field(default_factory=dict)  # current rows of every running batch member
 
@@ -214,6 +214,16 @@ def outcomes(r: Running, rows: Mapping[int, Task], status: int) -> list[tuple[Ta
             st = TaskState.SUCCESS if status == 0 else TaskState.FAILURE
         out.append((cur, st, exit_code, sig))
     return out
+
+
+def mates_limit(head: Task | None, t: Type | None) -> int:
+    """How many batch-mates the view needs to carry for this head: one batch's
+    worth. 0 for a solo head or a type that does not batch; -1 (no limit) in
+    fill mode, where ARG_MAX is the only bound."""
+    if head is None or t is None or head.solo:
+        return 0
+    per = t.tasks_per_invocation()
+    return -1 if per is None else per - 1
 
 
 def select_batch(view: View, env: Mapping[str, str] = {}, arg_limit: int | None = None) -> tuple[Type, Batch] | FailPending | None:

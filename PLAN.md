@@ -531,8 +531,9 @@ def update(state: Machine, view: View, event: Event, now: float) -> tuple[Machin
 | `Exit(code)` | leave the loop |
 
 The **view** is the database as `update` needs to see it, read by the shell
-immediately before each call: the head of the queue and its type, the head's
-candidate batch-mates (7.4), the rowids of `in_progress` rows with a cancel
+immediately before each call: the head of the queue and its type, one
+batch's worth of the head's candidate batch-mates (7.4; `machine.mates_limit`
+says how many, so the shell never reads more than it can launch), the rowids of `in_progress` rows with a cancel
 pending, and the current rows of every running batch member. Reads come in
 through the view; writes go out as commands. The database is never touched
 from inside `update`.

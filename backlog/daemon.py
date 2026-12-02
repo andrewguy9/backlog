@@ -26,7 +26,7 @@ from backlog import __version__, db, paths, runner
 from backlog.machine import (
     Machine, View, Event, Command, Tick, ChildExited, Launched, Refused, SpawnFailed, ReservedGone,
     SentinelExpired, Claimed, ClaimFailed, PendingFailed, StopRequested, ReserveAndSpawn, Signal, Claim,
-    Finish, FailPending, Log, Exit, update,
+    Finish, FailPending, Log, Exit, update, mates_limit,
 )
 
 USAGE = """backlogd
@@ -96,7 +96,8 @@ class Shell:
     def view(self) -> View:
         head = db.head(self.conn)
         head_type = db.get_type(self.conn, head.type) if head else None
-        mates = tuple(db.batch_mates(self.conn, head, None)) if head else ()
+        limit = mates_limit(head, head_type)
+        mates = tuple(db.batch_mates(self.conn, head, None if limit < 0 else limit)) if limit else ()
         rowids = [t.rowid for r in self.state.running.values() for t in r.tasks]
         rows = {t.rowid: t for t in db.tasks_by_rowid(self.conn, rowids)} if rowids else {}
         return View(head, head_type, mates, frozenset(db.cancel_requested_rowids(self.conn)), rows)
