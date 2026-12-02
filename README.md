@@ -394,6 +394,23 @@ exact command line that was run, as `parallel -t` would print it, so a
 failure can be reproduced by hand. `backlog task logs <id>` prints the latest
 run's log and `--all` prints every run. Tasks in a batch share one log file.
 
+## Installation
+
+backlog is a Python package with three dependencies: `docopt-ng`, `reserved`
+and `parsemonad`. Install it into the same virtual environment as `reserved`:
+
+```bash
+python -m venv env
+env/bin/pip install -r requirements.txt
+env/bin/pip install --no-deps -e .
+```
+
+That gives you `env/bin/backlog` and `env/bin/backlogd`. Run `backlogd` on
+the machine that runs `reserved`; `deploy/` has a systemd user unit and a
+launchd agent. The CLI and the daemon find each other through the database
+path: `BACKLOG_HOME` (default `~/.local/share/backlog`), `BACKLOG_DB`, or
+`--db` on either command.
+
 ## Command reference
 
 ### `backlog type create`
@@ -413,6 +430,18 @@ backlog type create [--replace] [--priority=<priority>] [-N <k>] [-n <k> | -m] [
 | `-n <k>`                  | Maximum arguments per command line, same as parallel's and xargs's `-n`. Must be a multiple of the arity. Default: the arity, so one task per invocation. See [Batching](#batching). |
 | `-m`                      | As many tasks per command line as fit in `ARG_MAX`, same as parallel's `-m`. Excludes `-n`. |
 | `--venv=<dir>`            | Directory with `bin/python` to put on the child's `PATH`. See [Virtual environment](#virtual-environment). |
+
+### `backlog type list` and `backlog type show`
+
+```
+backlog type list
+backlog type show <name>
+```
+
+`type list` prints one line per type: name, requirements, arity, batching
+(`x3` for three tasks per command line, `fill` for `-m`), and the script.
+`type show` prints every field of one type, including the script exactly as
+it will be run.
 
 ### `backlog task create`
 

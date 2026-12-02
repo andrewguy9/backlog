@@ -1,0 +1,16 @@
+# systemd user unit: ~/.config/systemd/user/backlogd.service
+# Adjust ExecStart to the venv where backlog is installed.
+[Unit]
+Description=backlog task daemon
+After=reserved.service
+Requires=reserved.service
+
+[Service]
+ExecStart=%h/.local/share/backlog/env/bin/backlogd
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

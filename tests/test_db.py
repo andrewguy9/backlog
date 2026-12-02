@@ -1,0 +1,162 @@
+import pytest
+
+from backlog import db
+from backlog.model import BySubmission, ByType, IllegalTransition, State, check_transition
+from tests.conftest import make_type
+
+
+def test_schema_and_version(conn):
+    assert conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == "1"
+    names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert {"types", "submissions", "tasks", "meta"} <= names
+
+
+def test_transitions_table():
+    legal = [(State.PENDING, State.IN_PROGRESS), (State.IN_PROGRESS, State.SUCCESS), (State.FAILURE, State.PENDING)]
+    for a, b in legal:
+        check_transition(a, b)
+    for a, b in [(State.SUCCESS, State.PENDING), (State.PENDING, State.SUCCESS), (State.CANCELLED, State.SUCCESS)]:
+        with pytest.raises(IllegalTransition):
+            check_transition(a, b)
+
+
+def test_put_type_and_replace_cascades_priority(conn):
+    t = make_type("t", priority=1)
+    assert db.put_type(conn, t, replace=False) is False
+    with pytest.raises(db.DbError, match="exists"):
+        db.put_type(conn, t, replace=False)
+    sid = db.create_submission(conn, t, "/tmp", [["a"], ["b"]])
+    assert all(x.priority == 1 for x in db.tasks(conn, BySubmission(sid)))
+    t2 = make_type("t", priority=5)
+    assert db.put_type(conn, t2, replace=True) is True
+    assert all(x.priority == 5 for x in db.tasks(conn, BySubmission(sid)))
+
+
+def test_identical_submissions_are_distinct(conn):
+    t = make_type()
+    db.put_type(conn, t, False)
+    s1 = db.create_submission(conn, t, "/tmp", [["a"]])
+    s2 = db.create_submission(conn, t, "/tmp", [["a"]])
+    assert s1 != s2
+    assert len(db.tasks(conn, ByType("t"))) == 2
+
+
+def test_resolve_id(conn):
+    t = make_type()
+    db.put_type(conn, t, False)
+    sid = db.create_submission(conn, t, "/tmp", [["a"], ["b"]])
+    ids = [x.id for x in db.tasks(conn, ByType("t"))]
+    assert db.resolve_id(conn, "tasks", ids[0][:8]) == ids[0]
+    assert db.resolve_id(conn, "tasks", ids[0]) == ids[0]
+    assert db.resolve_id(conn, "submissions", sid[:6]) == sid
+    with pytest.raises(db.DbError, match="too short"):
+        db.resolve_id(conn, "tasks", "abc")
+    with pytest.raises(db.DbError, match="no task matches"):
+        db.resolve_id(conn, "tasks", "zzzz")
+    # Force an ambiguity.
+    conn.execute("UPDATE tasks SET id = 'aaaa-1' WHERE id=?", (ids[0],))
+    conn.execute("UPDATE tasks SET id = 'aaaa-2' WHERE id=?", (ids[1],))
+    with pytest.raises(db.DbError, match="ambiguous"):
+        db.resolve_id(conn, "tasks", "aaaa")
+
+
+def test_head_batch_and_claim(conn):
+    t = make_type("t", max_args=3)
+    db.put_type(conn, t, False)
+    db.create_submission(conn, t, "/a", [["1"], ["2"], ["3"], ["4"]])
+    db.create_submission(conn, t, "/b", [["5"]])
+    head = db.head(conn)
+    assert head.args == ["1"]
+    mates = db.batch_mates(conn, head, 2)
+    assert [m.args for m in mates] == [["2"], ["3"]]
+    # cwd differs: never a batch-mate
+    assert all(m.cwd == "/a" for m in db.batch_mates(conn, head, None))
+    assert len(db.batch_mates(conn, head, None)) == 3
+    batch = [head, *mates]
+    assert db.try_claim(conn, batch, 123, "/log") is True
+    assert db.head(conn).args == ["4"]
+    # Second claim of the same rows fails and changes nothing.
+    assert db.try_claim(conn, batch, 124, "/log2") is False
+    claimed = db.tasks_by_rowid(conn, [x.rowid for x in batch])
+    assert all(x.state == State.IN_PROGRESS and x.pid == 123 for x in claimed)
+
+
+def test_priority_and_solo_rules(conn):
+    hi = make_type("hi", priority=10, max_args=5)
+    lo = make_type("lo", priority=0)
+    db.put_type(conn, hi, False)
+    db.put_type(conn, lo, False)
+    db.create_submission(conn, lo, "/a", [["low"]])
+    sid = db.create_submission(conn, hi, "/a", [["h1"], ["h2"]])
+    assert db.head(conn).args == ["h1"]
+    # A pending task whose priority was lowered is not swept into the batch.
+    conn.execute("UPDATE tasks SET priority=0 WHERE args='[\"h2\"]'")
+    assert db.batch_mates(conn, db.head(conn), None) == []
+    conn.execute("UPDATE tasks SET priority=10, solo=1 WHERE args='[\"h2\"]'")
+    assert db.batch_mates(conn, db.head(conn), None) == []
+    conn.execute("UPDATE tasks SET solo=1 WHERE args='[\"h1\"]'")
+    assert db.batch_mates(conn, db.head(conn), None) == []
+
+
+def test_finish_cancel_resubmit_clear(conn):
+    t = make_type("t", max_args=2)
+    db.put_type(conn, t, False)
+    sid = db.create_submission(conn, t, "/a", [["1"], ["2"], ["3"]])
+    a, b, c = db.tasks(conn, ByType("t"))
+    db.try_claim(conn, [a, b], 1, "/log")
+    db.finish(conn, [(a, State.SUCCESS, 0, None), (b, State.FAILURE, 1, None)])
+    a, b, c = db.tasks(conn, ByType("t"))
+    assert (a.state, a.exit_code) == (State.SUCCESS, 0)
+    assert (b.state, b.exit_code) == (State.FAILURE, 1)
+    # cancel: pending -> cancelled; in_progress -> cancel_requested
+    db.try_claim(conn, [c], 2, "/log2")
+    cancelled, requested = db.cancel(conn, ByType("t"), None)
+    assert [x.id for x in requested] == [c.id]
+    assert cancelled == []
+    assert db.cancel_requested_rowids(conn) == {c.rowid}
+    db.finish(conn, [(c, State.CANCELLED, None, 15)])
+    # resubmit failed + cancelled -> pending solo
+    victims = db.resubmit(conn, BySubmission(sid), None, batch=False)
+    assert {x.id for x in victims} == {b.id, c.id}
+    pend = db.tasks(conn, ByType("t"), [State.PENDING])
+    assert all(x.solo and x.exit_code is None and x.finished_at is None for x in pend)
+    # clear: success only; submission survives
+    gone = db.clear(conn, ByType("t"), [State.SUCCESS])
+    assert [x.id for x in gone] == [a.id]
+    assert db.get_submission(conn, sid) is not None
+    db.clear(conn, ByType("t"), None)
+    assert db.get_submission(conn, sid) is None
+    assert db.list_submissions(conn) == []
+
+
+def test_clear_never_touches_in_progress(conn):
+    t = make_type()
+    db.put_type(conn, t, False)
+    db.create_submission(conn, t, "/a", [["1"]])
+    (a,) = db.tasks(conn, ByType("t"))
+    db.try_claim(conn, [a], 1, "/log")
+    assert db.clear(conn, ByType("t"), None) == []
+    assert db.tasks(conn, ByType("t"))[0].state == State.IN_PROGRESS
+
+
+def test_sweep_orphans(conn):
+    t = make_type()
+    db.put_type(conn, t, False)
+    db.create_submission(conn, t, "/a", [["1"], ["2"]])
+    a, b = db.tasks(conn, ByType("t"))
+    db.try_claim(conn, [a], 1, "/log")
+    orphans = db.sweep_orphans(conn)
+    assert [x.id for x in orphans] == [a.id]
+    a2 = db.get_task(conn, a.id)
+    assert a2.state == State.FAILURE and a2.exit_code is None and a2.pid is None
+
+
+def test_list_submissions_counts(conn):
+    t = make_type()
+    db.put_type(conn, t, False)
+    s1 = db.create_submission(conn, t, "/a", [["1"], ["2"], ["3"]])
+    a, b, c = db.tasks(conn, BySubmission(s1))
+    db.try_claim(conn, [a, b], 1, "/l")
+    db.finish(conn, [(a, State.SUCCESS, 0, None), (b, State.FAILURE, 2, None)])
+    (row,) = db.list_submissions(conn)
+    assert (row["total"], row["done"], row["failed"]) == (3, 2, 1)
