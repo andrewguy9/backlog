@@ -564,14 +564,16 @@ disappears from the list once `task clear` has removed its last task.
 ### `backlogd`
 
 ```
-backlogd [-t] [--db=<path>] [--poll=<seconds>]
+backlogd [-t] [--db=<path>] [--poll=<seconds>] [--socket=<path>] [--kill-grace=<seconds>]
 ```
 
-| Option            | Meaning |
-|-------------------|---------|
-| `-t`              | Echo each command line to stderr as it starts, like `parallel -t`. |
-| `--db=<path>`     | Path to the sqlite database. Defaults to the backlog data directory. The CLI uses the same default. |
-| `--poll=<seconds>`| How often to retry a refused reservation and check for new tasks. |
+| Option                   | Meaning |
+|--------------------------|---------|
+| `-t`                     | Echo each command line to stderr as it starts, like `parallel -t`. |
+| `--db=<path>`            | Path to the sqlite database. Defaults to the backlog data directory. The CLI uses the same default. |
+| `--poll=<seconds>`       | How often to retry a refused reservation and check for new tasks. Default 1. |
+| `--socket=<path>`        | The `reserved` socket, if it is not at the default location. |
+| `--kill-grace=<seconds>` | How long a task gets after SIGTERM before SIGKILL, on cancel or shutdown. Default 10. |
 
 Task and submission ids are UUIDs. Anywhere one is accepted, any unique
 prefix works.

@@ -1,25 +1,38 @@
-"""backlogd: the scheduler loop (PLAN section 7)."""
+"""backlogd: the imperative shell around ``machine.update`` (PLAN section 7).
+
+The shell owns every OS resource: the database connection, child processes
+and their log files, signal handlers, the timer, and the sentinel
+reservation. It translates each of those into events, reads a ``View`` of the
+database, calls ``update``, and performs the commands that come back. Any
+command whose result matters becomes another event. Decisions live in
+``machine.py``; nothing here decides anything.
+"""
 
 from __future__ import annotations
 
 import fcntl
 import os
+import select
 import signal
 import sys
 import time
+from collections import deque
 from collections.abc import Callable
 from typing import IO
 
 from docopt import DocoptExit, docopt
 
-from backlog import __version__, db, paths, runner, script
-from backlog.model import State, Task
-from backlog.runner import Backend, Running, SpawnFailure
+from backlog import __version__, db, paths, runner
+from backlog.machine import (
+    Machine, View, Event, Command, Tick, ChildExited, Launched, Refused, SpawnFailed, ReservedGone,
+    SentinelExpired, Claimed, ClaimFailed, PendingFailed, StopRequested, ReserveAndSpawn, Signal, Claim,
+    Finish, FailPending, Log, Exit, update,
+)
 
 USAGE = """backlogd
 
 Usage:
-    backlogd [-t] [--db=<path>] [--poll=<seconds>] [--socket=<path>]
+    backlogd [-t] [--db=<path>] [--poll=<seconds>] [--socket=<path>] [--kill-grace=<seconds>]
     backlogd (-h | --help)
     backlogd --version
 
@@ -28,29 +41,35 @@ Options:
     --db=<path>         SQLite database. Defaults to BACKLOG_DB or the data dir.
     --poll=<seconds>    Seconds between scheduler passes [default: 1].
     --socket=<path>     reserved socket; passed through to the SDK.
+    --kill-grace=<seconds>
+                        Seconds between SIGTERM and SIGKILL on cancel or
+                        shutdown [default: 10].
 """
 
 KILL_GRACE = 10.0
 
 
-class Daemon:
+class _Exit(Exception):
+    def __init__(self, code: int) -> None:
+        self.code = code
+
+
+class Shell:
     def __init__(
-        self, conn, dbpath: str, backend: Backend, *, trace: bool = False, poll: float = 1.0,
-        kill_grace: float = KILL_GRACE, sleep: Callable[[float], None] = time.sleep, err: IO[str] | None = None,
-        clock: Callable[[], float] = time.monotonic,
+        self, conn, dbpath: str, *, socket_path: str | None = None, trace: bool = False, poll: float = 1.0,
+        kill_grace: float = KILL_GRACE, err: IO[str] | None = None, clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.conn = conn
         self.dbpath = dbpath
-        self.backend = backend
+        self.socket_path = socket_path
         self.trace = trace
         self.poll = poll
-        self.kill_grace = kill_grace
-        self.sleep = sleep
         self.clock = clock
         self.err = err or sys.stderr
-        self.running: list[Running] = []
-        self.stopping = False
-        self.fatal: str | None = None
+        self.state = Machine(kill_grace=kill_grace, env=dict(os.environ))
+        self.children: dict[int, runner.Spawned] = {}
+        self.stop_flag = False
+        self.stop_sent = False
 
     def log(self, msg: str) -> None:
         print(f"backlogd: {msg}", file=self.err, flush=True)
@@ -70,142 +89,152 @@ class Daemon:
             self.log(f"marked {len(orphans)} orphaned task(s) failed")
 
     def request_stop(self, *_: object) -> None:
-        self.stopping = True
+        self.stop_flag = True
 
-    # ------------------------------------------------------------ one pass
+    # ------------------------------------------------------------- view
 
-    def launch_one(self) -> bool:
-        """Try to start the head of the queue. True if the pass did work."""
+    def view(self) -> View:
         head = db.head(self.conn)
-        if head is None:
-            return False
-        t = db.get_type(self.conn, head.type)
-        if t is None:
-            db.fail_pending(self.conn, [head], 126, None)
-            return True
-        parsed = script.parse_script(t.script)
-        per = t.tasks_per_invocation()
-        mates = db.batch_mates(self.conn, head, None if per is None else per - 1)
-        batch = [head, *mates]
-        n = script.fit_batch(parsed, [x.args for x in batch])
-        if n == 1 and len(batch) >= 1 and not script.fits(parsed, [head.args]):
-            log, path = runner.open_log(self.dbpath, head, "spawn", [], "arguments exceed ARG_MAX even alone")
-            log.close()
-            db.fail_pending(self.conn, [head], 126, path)
-            self.log(f"task {head.id[:8]} exceeds ARG_MAX; marked failed")
-            return True
-        batch = batch[:n]
-        try:
-            result = runner.launch(t, batch, self.backend, self.dbpath, trace=self.trace, err=self.err)
-        except runner.Refused:
-            return False
-        except runner.Gone as exc:
-            self.fatal = f"reserved unavailable: {exc}"
-            self.stopping = True
-            return False
-        if isinstance(result, SpawnFailure):
-            db.fail_pending(self.conn, result.tasks, result.exit_code, result.log_path)
-            self.log(f"task {head.id[:8]} failed to start (exit {result.exit_code})")
-            return True
-        if not db.try_claim(self.conn, batch, result.child.pid, result.log_path):
-            # A CLI clear/cancel raced us between select and launch.
-            self._killpg(result.child, signal.SIGKILL)
-            result.child.wait()
-            result.log.close()
-            return True
-        self.running.append(result)
-        return True
+        head_type = db.get_type(self.conn, head.type) if head else None
+        mates = tuple(db.batch_mates(self.conn, head, None)) if head else ()
+        rowids = [t.rowid for r in self.state.running.values() for t in r.tasks]
+        rows = {t.rowid: t for t in db.tasks_by_rowid(self.conn, rowids)} if rowids else {}
+        return View(head, head_type, mates, frozenset(db.cancel_requested_rowids(self.conn)), rows)
 
-    def handle_cancels(self) -> None:
-        wanted = db.cancel_requested_rowids(self.conn)
-        if not wanted:
-            return
-        now = self.clock()
-        for r in self.running:
-            if not any(t.rowid in wanted for t in r.tasks):
-                continue
-            if r.cancel_sent_at is None:
-                self._killpg(r.child, signal.SIGTERM)
-                r.cancel_sent_at = now
-            elif now - r.cancel_sent_at > self.kill_grace:
-                self._killpg(r.child, signal.SIGKILL)
+    # ---------------------------------------------------------- commands
 
-    def reap(self) -> None:
-        for r in list(self.running):
-            rc = r.child.poll()
+    def perform(self, cmd: Command) -> list[Event]:
+        from reserved import sdk
+
+        match cmd:
+            case ReserveAndSpawn(t, batch):
+                try:
+                    res = runner.launch(t, list(batch), self.dbpath, self.socket_path, trace=self.trace, err=self.err)
+                except sdk.DaemonNotRunningError as exc:
+                    return [ReservedGone(str(exc))]
+                except sdk.ReservationError:
+                    return [Refused(batch)]
+                if isinstance(res, runner.SpawnFailure):
+                    return [SpawnFailed(batch, res.exit_code, res.log_path)]
+                self.children[res.child.pid] = res
+                return [Launched(batch, res.child.pid, res.log_path)]
+            case Signal(pid, sig):
+                _killpg(pid, sig)
+                return []
+            case Claim(batch, pid, log_path):
+                ok = db.try_claim(self.conn, list(batch), pid, log_path)
+                return [Claimed(pid) if ok else ClaimFailed(pid)]
+            case Finish(outcomes):
+                db.finish(self.conn, list(outcomes))
+                return []
+            case FailPending(batch, exit_code, log_path, note):
+                path = log_path or runner.spawn_log(self.dbpath, batch[0], [], note or "")
+                db.fail_pending(self.conn, list(batch), exit_code, path)
+                return [PendingFailed(batch)]
+            case Log(msg):
+                self.log(msg)
+                return []
+            case Exit(code):
+                raise _Exit(code)
+        raise TypeError(f"unknown command {cmd!r}")
+
+    def step(self, ev: Event) -> None:
+        """Feed one event and run the machine to quiescence."""
+        queue: deque[Event] = deque([ev])
+        while queue:
+            self.state, cmds = update(self.state, self.view(), queue.popleft(), self.clock())
+            for cmd in cmds:
+                queue.extend(self.perform(cmd))
+
+    # ------------------------------------------------------------ events
+
+    def reap(self) -> list[Event]:
+        out: list[Event] = []
+        for pid, sp in list(self.children.items()):
+            rc = sp.child.poll()
             if rc is None:
                 continue
-            exit_code, sig = (rc, None) if rc >= 0 else (None, -rc)
-            current = {t.rowid: t for t in db.tasks_by_rowid(self.conn, [t.rowid for t in r.tasks])}
-            any_cancel = any(t.cancel_requested for t in current.values())
-            outcomes = []
-            for t in r.tasks:
-                cur = current.get(t.rowid)
-                if cur is None or cur.state != State.IN_PROGRESS:
-                    continue  # cleared or otherwise moved under us; nothing to record
-                if cur.cancel_requested:
-                    state = State.CANCELLED
-                elif any_cancel:
-                    state = State.PENDING
-                else:
-                    state = State.SUCCESS if rc == 0 else State.FAILURE
-                outcomes.append((cur, state, exit_code, sig))
-            db.finish(self.conn, outcomes)
-            r.log.close()
-            self.running.remove(r)
+            sp.log.close()
+            del self.children[pid]
+            out.append(ChildExited(pid, rc))
+        return out
 
-    # ------------------------------------------------------------ loop
+    def events(self, sentinel) -> list[Event]:
+        """Everything that has happened since the last wakeup, then a Tick."""
+        from reserved import sdk
+
+        out: list[Event] = []
+        if self.stop_flag and not self.stop_sent:
+            self.stop_sent = True
+            out.append(StopRequested())
+        try:
+            sentinel.check()
+        except sdk.ReservationExpiredError as exc:
+            out.append(SentinelExpired(str(exc)))
+        except sdk.DaemonNotRunningError as exc:
+            out.append(ReservedGone(str(exc)))
+        out += self.reap()
+        out.append(Tick())
+        return out
+
+    # -------------------------------------------------------------- loop
 
     def run(self) -> int:
-        with self.backend.sentinel() as sentinel:
-            while not self.stopping:
-                try:
-                    sentinel.check()
-                except self.backend.Expired as exc:
-                    self.fatal = f"reserved restarted: {exc}"
-                    break
-                self.handle_cancels()
-                self.reap()
-                if self.stopping:
-                    break
-                if not self.launch_one():
-                    self.sleep(self.poll)
-            self.shutdown()
-        if self.fatal:
-            self.log(self.fatal)
-            return 1
-        return 0
+        with runner.sentinel(self.socket_path) as sentinel:
+            wake = self._install_signals()
+            try:
+                while True:
+                    for ev in self.events(sentinel):
+                        self.step(ev)
+                    self._wait(wake)
+            except _Exit as exc:
+                return exc.code
+            finally:
+                self._remove_signals()
+                for sp in self.children.values():
+                    sp.log.close()
 
-    def shutdown(self) -> None:
-        self.stopping = True
-        if not self.running:
+    def _wait(self, wake: int) -> None:
+        if self.stop_flag and not self.stop_sent:
             return
-        self.log(f"stopping; terminating {len(self.running)} running process group(s)")
-        for r in self.running:
-            self._killpg(r.child, signal.SIGTERM)
-        deadline = self.clock() + self.kill_grace
-        while self.running and self.clock() < deadline:
-            self.reap()
-            if self.running:
-                self.sleep(0.1)
-        for r in self.running:
-            self._killpg(r.child, signal.SIGKILL)
-        while self.running:
-            self.reap()
-            if self.running:
-                self.sleep(0.1)
+        timeout = self.poll if not self.state.stopping else min(self.poll, 0.1)
+        readable, _, _ = select.select([wake], [], [], timeout)
+        if readable:
+            try:
+                while os.read(wake, 4096):
+                    pass
+            except BlockingIOError:
+                pass
 
-    @staticmethod
-    def _killpg(child, sig: signal.Signals) -> None:
+    def _install_signals(self) -> int:
+        r, w = os.pipe()
+        os.set_blocking(r, False)
+        os.set_blocking(w, False)
+        self._old_wakeup = signal.set_wakeup_fd(w)
+        self._pipe = (r, w)
+        signal.signal(signal.SIGCHLD, lambda *_: None)
+        signal.signal(signal.SIGTERM, self.request_stop)
+        signal.signal(signal.SIGINT, self.request_stop)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        return r
+
+    def _remove_signals(self) -> None:
+        signal.set_wakeup_fd(self._old_wakeup)
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        for fd in self._pipe:
+            os.close(fd)
+
+
+def _killpg(pid: int, sig: int) -> None:
+    try:
+        os.killpg(pid, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
         try:
-            os.killpg(child.pid, sig)
+            os.kill(pid, sig)
         except ProcessLookupError:
             pass
-        except PermissionError:
-            try:
-                child.send_signal(sig)
-            except ProcessLookupError:
-                pass
 
 
 def acquire_lock(path: str) -> int:
@@ -219,6 +248,8 @@ def acquire_lock(path: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from reserved import sdk
+
     try:
         args = docopt(USAGE, argv=sys.argv[1:] if argv is None else argv, version=f"backlogd {__version__}")
     except DocoptExit as exc:
@@ -226,8 +257,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         poll = float(args["--poll"])
+        kill_grace = float(args["--kill-grace"])
     except ValueError:
-        print("backlogd: --poll must be a number", file=sys.stderr)
+        print("backlogd: --poll and --kill-grace must be numbers", file=sys.stderr)
         return 2
     dbpath = paths.db_path(args["--db"])
     paths.ensure_dirs(dbpath)
@@ -237,15 +269,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"backlogd: another backlogd holds {paths.lock_path(dbpath)}", file=sys.stderr)
         return 1
     conn = db.open_db(dbpath)
-    backend = runner.ReservedBackend(args["--socket"])
-    d = Daemon(conn, dbpath, backend, trace=bool(args["-t"]), poll=poll)
-    d.sweep()
-    signal.signal(signal.SIGTERM, d.request_stop)
-    signal.signal(signal.SIGINT, d.request_stop)
-    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    shell = Shell(conn, dbpath, socket_path=args["--socket"], trace=bool(args["-t"]), poll=poll, kill_grace=kill_grace)
+    shell.sweep()
     try:
-        return d.run()
-    except backend.Gone as exc:
+        return shell.run()
+    except sdk.DaemonNotRunningError as exc:
         print(f"backlogd: reserved unavailable: {exc}", file=sys.stderr)
         return 1
     finally:
