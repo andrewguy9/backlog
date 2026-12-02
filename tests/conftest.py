@@ -43,7 +43,7 @@ def served(conn, dbpath, tmp_path, monkeypatch):
     path is relative because AF_UNIX paths are short and tmp_path is not."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("BACKLOG_SOCKET", "b.sock")
-    local = store.LocalStore(conn, dbpath)
+    local = store.LocalStore(conn, dbpath, os.getuid())
     listener = server.Listener(server.Server(local), "b.sock")
     stop = threading.Event()
     thread = threading.Thread(target=server.serve, args=(listener, stop), daemon=True)

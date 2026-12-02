@@ -48,12 +48,14 @@ METHODS = frozenset(n for n in Store.__dict__ if not n.startswith("_"))
 class LocalStore:
     """The daemon's view, scoped to one owner. `uid` is who the current request
     came from, as the kernel reported it; every query passes it down so a
-    caller sees and touches only types, submissions and tasks that are theirs."""
+    caller sees and touches only types, submissions and tasks that are theirs.
+    The daemon constructs one as itself (policy.daemon_uid()) and derives one
+    per request with `as_user`."""
 
-    def __init__(self, conn, dbpath: str, uid: int | None = None) -> None:
+    def __init__(self, conn, dbpath: str, uid: int) -> None:
         self.conn = conn
         self.dbpath = dbpath
-        self.uid = policy.daemon_uid() if uid is None else uid
+        self.uid = uid
 
     def as_user(self, uid: int) -> "LocalStore":
         return LocalStore(self.conn, self.dbpath, uid)

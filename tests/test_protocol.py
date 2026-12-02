@@ -36,7 +36,7 @@ def test_peer_uid_is_the_kernels_answer():
 
 
 def test_server_injects_uid_and_ignores_anything_the_client_says(conn, dbpath):
-    local = store.LocalStore(conn, dbpath)
+    local = store.LocalStore(conn, dbpath, os.getuid())
     srv = server.Server(local)
     db.put_type(conn, make_type(), False)
     # a client cannot pass uid or user: the method does not take them
@@ -48,7 +48,7 @@ def test_server_injects_uid_and_ignores_anything_the_client_says(conn, dbpath):
 
 
 def test_server_rejects_unknown_methods_and_bad_lines(conn, dbpath):
-    srv = server.Server(store.LocalStore(conn, dbpath))
+    srv = server.Server(store.LocalStore(conn, dbpath, os.getuid()))
     resp = protocol.loads(srv.handle(protocol.request(1, "finish", [], {}), uid=1))
     assert resp["error"]["type"] == "AttributeError"
     resp = protocol.loads(srv.handle(protocol.request(1, "__class__", [], {}), uid=1))
