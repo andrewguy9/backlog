@@ -397,12 +397,10 @@ run's log and `--all` prints every run. Tasks in a batch share one log file.
 ## Installation
 
 backlog is a Python package with three dependencies: `docopt-ng`, `reserved`
-and `parsemonad`. Install `backlogd` so that everyone who shares the hardware
-submits to the same queue: priority is only scheduled across the tasks one
-daemon can see. [INSTALL.md](INSTALL.md) has the recipes, a machine-wide
-systemd service for shared boxes and a per-user systemd service or launchd
-agent for single-user ones, each with verification, upgrade and removal
-steps. The short, per-user version:
+and `parsemonad`. Install one `backlogd` per submitting account. Priority is
+scheduled only across the tasks each daemon sees; a shared `reserved` service
+can still coordinate hardware across accounts. [INSTALL.md](INSTALL.md) has
+the per-user systemd and launchd recipes. The short version:
 
 ```bash
 python3 -m venv ~/.local/share/backlog/venv
@@ -414,8 +412,10 @@ Run `backlogd` on the machine that runs `reserved`, pointed at the same
 `reserved` socket. The CLI never touches the database; it talks to `backlogd`
 over a Unix socket, found via `--socket`, else `BACKLOG_SOCKET`, else the
 machine-wide `/run/backlog/backlogd.sock` if it exists, else
-`$XDG_RUNTIME_DIR/backlogd.sock`. Every `backlog` command needs the daemon
-running and exits 3 with `backlogd is not running` otherwise.
+`$XDG_RUNTIME_DIR/backlogd.sock`. If a service-account socket exists on a
+multi-user host, set `BACKLOG_SOCKET` to your own per-user socket. Every
+`backlog` command needs the daemon running and exits 3 with `backlogd is not
+running` otherwise.
 
 ## Command reference
 
@@ -564,9 +564,8 @@ a41c0f77  upscale     maria   2026-12-02 13:50  40/40   0 failed
 
 The columns are the short submission id, type, the user who submitted,
 creation time, finished tasks over total, and the failed count (cancelled
-tasks count as failed). On a machine-wide queue the user column is how you
-tell whose work is whose.
-This is how to recover an id after `task create --async`. A submission
+tasks count as failed). The user column records the UID's account name at
+submission time. This is how to recover an id after `task create --async`. A submission
 disappears from the list once `task clear` has removed its last task.
 
 ### `backlogd`
@@ -589,14 +588,15 @@ prefix works.
 
 ## Daemon
 
-`backlogd` runs as a systemd service on Linux, machine-wide or per user, as a
-launchd agent on macOS, or directly from the command line. One daemon per
-queue; the queue should be as wide as the hardware it schedules. The CLI
-reaches the daemon only through its socket, and the daemon records who
-submitted from the kernel's peer credentials, never from anything the CLI
-sends. On a shared machine every task runs as the daemon's account and every
-submitter can see and manage every task; see the trust model in
-[INSTALL.md](INSTALL.md).
+`backlogd` runs as a per-user systemd service on Linux, a launchd agent on
+macOS, or directly from the command line. The current **single-user policy**
+has two checks: it accepts socket connections only from its own UID, which it
+reads from the kernel's peer credentials, and it launches a batch only if
+every task was submitted by that same UID. The CLI cannot provide an identity
+in its request. Mismatched and unknown owners fail without execution. A
+dedicated system account may also run backlogd, but only that account can
+submit jobs to it. Future policies may define different admission and launch
+rules; they are not implemented yet. See [INSTALL.md](INSTALL.md).
 
 Tasks are recorded in a local sqlite file and move through a state machine:
 

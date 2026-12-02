@@ -38,7 +38,7 @@ class Server:
 class Listener:
     """Non-blocking accept/read/respond, driven by an external select loop."""
 
-    def __init__(self, server: Server, path: str, mode: int = 0o660) -> None:
+    def __init__(self, server: Server, path: str, mode: int = 0o600) -> None:
         self.server = server
         self.path = path
         if os.path.lexists(path):
@@ -70,6 +70,10 @@ class Listener:
         try:
             uid = protocol.peer_uid(c)
         except OSError:
+            c.close()
+            return
+        # Single-user policy: accept only callers with our execution UID.
+        if uid != os.geteuid():
             c.close()
             return
         c.setblocking(False)

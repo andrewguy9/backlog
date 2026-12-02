@@ -1,37 +1,30 @@
 # Installing backlog
 
-Install `backlogd` so that it is reachable by every user and service that
-needs to coordinate to share the hardware. Its ability to use the machine
-well depends on its scope: priority is only scheduled across the tasks one
-daemon can see. On a box several people use, that means one machine-wide
-daemon and one queue. On a single-user box a per-user daemon sees everything
-anyway, and the per-user recipes below are simpler.
+The current **single-user policy** uses a separate `backlogd` for each user
+who submits jobs. Each daemon accepts only its own UID over the Unix socket,
+and only launches jobs whose submission UID matches its own. Other admission
+and execution policies may be added later; none are implemented yet. Hardware
+can still be shared through a machine-wide `reserved` service. Backlog
+priority applies within each user's
+queue; it does not schedule priority across separate users' queues.
 
 | Environment | Runs as | Who may submit | Starts | Installation |
 | --- | --- | --- | --- | --- |
-| [Linux system service](#linux-system-service) | Dedicated `backlog` account | Members of `gpu-users` | At boot | `/opt/backlog/venv`, state in `/var/lib/backlog` |
+| [Linux system service](#linux-system-service-service-account-only) | Dedicated `backlog` account | `backlog` only | At boot | `/opt/backlog/venv`, state in `/var/lib/backlog` |
 | [Linux user service](#linux-user-service) | Your account | You | At login, or at boot with lingering | `~/.local/share/backlog/venv` |
 | [macOS user agent](#macos-user-agent) | Your account | You | At graphical login | `~/.local/share/backlog/venv` |
 
-Match the scope of `reserved`: a machine-wide `reserved` with a machine-wide
-`backlogd`, or per-user with per-user. Install and verify `reserved` first,
-following [its INSTALL.md](https://github.com/andrewguy9/Reserved/blob/main/INSTALL.md);
+Per-user backlogd may connect to per-user or machine-wide `reserved`. Install
+and verify `reserved` first, following
+[its INSTALL.md](https://github.com/andrewguy9/Reserved/blob/main/INSTALL.md);
 `reserve-status` must work before anything below will.
 
-**Trust model of the shared queue.** Nothing but `backlogd` touches the
-database or the logs; they live in a directory only the `backlog` account can
-read. The CLI talks to the daemon over a Unix socket whose group is
-`gpu-users`, and the daemon learns who is calling from the kernel
-(`SO_PEERCRED`), so the uid recorded on every submission is a fact, not a
-claim. Membership of `gpu-users` is the trust boundary, as it is for
-`reserved`'s socket: today every member can see, cancel, clear and resubmit
-everyone's tasks, and every task runs as the `backlog` account. Task working
-directories and `--venv` directories must be readable by `backlog`, and the
-files a task writes belong to `backlog`. `backlogd` runs without privileges
-and must stay that way: it executes whatever is in the queue, so any power it
-held, root or a setuid capability, would belong to every submitter. How tasks
-might one day run under the submitter's own identity is an open decision; the
-recorded uid is what any such design will key on.
+**Single-user policy.** The daemon checks the kernel's peer UID before reading
+a request. Jobs run with the daemon's identity only when their recorded
+submission UID matches. These are separate admission and launch decisions.
+The database and logs should remain private to the account running backlogd;
+database ownership is not an authentication method.
+Do not run backlogd as root: its jobs inherit the daemon's privileges.
 
 ## Prerequisites and source
 
@@ -61,90 +54,19 @@ backlog venv afterwards so the two cannot drift:
 <venv>/bin/python -m pip install --no-deps --force-reinstall /path/to/Reserved
 ```
 
-## Linux system service
+## Linux system service (service account only)
 
-This recipe requires sudo. It creates a service account; the daemon itself
-runs without privileges. It assumes the machine-wide `reserved` from its own
-INSTALL.md, which provides the `gpu-users` group and
-`/var/run/reserved.sock`.
+The system unit runs as a dedicated `backlog` account. Only that account can
+submit jobs; membership in `gpu-users` grants access to the shared `reserved`
+socket, not to backlogd. This is useful for workloads owned by that service
+account. For Andrew and Jenny to run jobs under their own accounts, each must
+run a per-user backlogd as described below. A shared `reserved` can still
+coordinate their hardware reservations.
 
-### 1. Install the package
-
-```sh
-sudo install -d -m 0755 /opt/backlog
-sudo "$(command -v python3)" -m venv /opt/backlog/venv
-sudo /opt/backlog/venv/bin/python -m pip install .
-sudo chmod -R a+rX /opt/backlog/venv
-
-getent group gpu-users >/dev/null || sudo groupadd gpu-users
-id backlog >/dev/null 2>&1 || sudo useradd --system --home-dir /var/lib/backlog --no-create-home --gid gpu-users backlog
-sudo -u backlog /opt/backlog/venv/bin/python -I -c 'import backlog, reserved'
-```
-
-Use a machine-wide Python the service account can execute; a Python inside a
-private home directory may not be. The `backlog` account's primary group is
-`gpu-users` so that what it creates is shared with submitters, and so that it
-may connect to the `reserved` socket.
-
-### 2. Install and enable the unit
-
-```sh
-sudo install -m 0644 deploy/systemd/system/backlogd.service /etc/systemd/system/backlogd.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now backlogd.service
-sudo systemctl status backlogd.service --no-pager
-```
-
-systemd creates `/var/lib/backlog` as `backlog:gpu-users` mode `2770`
-(`StateDirectory`). The database, its lock, and `logs/` live there. The unit
-sets `BACKLOG_HOME` and `RESERVED_SOCKET` explicitly and runs the daemon with
-`UMask=0007`, so logs are `0660` and readable by every submitter.
-
-Tasks inherit the daemon's environment, which under systemd is minimal. If
-your scripts call tools by bare name (`ffmpeg`, `python`), uncomment and edit
-the `Environment=PATH=...` line and `daemon-reload` and restart. Types
-created with `--venv` get that venv's `bin` prepended regardless.
-
-### 3. Configure submitters and verify
-
-Every submitter must be in `gpu-users` (log out and in after `usermod`) and
-have the CLI on their path. No variables are needed: the CLI connects to
-`/run/backlog/backlogd.sock` whenever that directory exists.
-
-```sh
-sudo usermod -aG gpu-users "$(id -un)"
-# new login shell
-id -nG | tr ' ' '\n' | grep -x gpu-users
-export PATH="/opt/backlog/venv/bin:$PATH"
-backlog --version
-
-backlog type create smoke type=cpu,ram=1 -- sh -c 'echo hello {} from $(id -un)'
-backlog task create smoke world
-backlog task logs "$(backlog task status smoke | awk '{print $1}')"
-backlog submission list
-sudo journalctl -u backlogd.service -n 20 --no-pager
-```
-
-`task create` should print one progress line and `1 succeeded, 0 failed`.
-The log should read the command line, then `hello world from backlog`. The
-submission list shows your user name in the third column; on a shared queue
-that is how you tell whose work is whose. `reserve-status` shows one entry
-named `backlogd` (the daemon's sentinel) and nothing else from backlog while
-idle.
-
-On a GPU machine, also confirm the lease reaches the child:
-
-```sh
-backlog type create gpucheck type=cuda,ram=256 -- sh -c 'env | grep -i -E "cuda|reserved"'
-backlog task create gpucheck x
-backlog task logs "$(backlog task status gpucheck | awk '{print $1}')"
-```
-
-Add the `PATH` export to your shell startup file. A user who wants a private
-queue beside the shared one, for example to test scripts, runs their own
-`backlogd` with `BACKLOG_HOME=~/.local/share/backlog` and
-`BACKLOG_SOCKET=$XDG_RUNTIME_DIR/backlogd.sock`, and exports the same
-`BACKLOG_SOCKET` in the shell that submits to it; the two never see each other.
+The system unit remains at `deploy/systemd/system/backlogd.service` for
+service-owned workloads. If you previously submitted to its socket as another
+user, those connections will now be refused. Start a per-user service and set
+`BACKLOG_SOCKET` explicitly if the system socket directory also exists.
 
 ## Linux user service
 
@@ -178,13 +100,13 @@ Then point it at your `reserved`, by editing the copied unit:
   `Environment=RESERVED_SOCKET=/var/run/reserved.sock` and delete the two
   `reserved.socket` lines. Your account must be in `gpu-users`.
 
-If the machine also has a system `backlogd` and you want a private queue
-anyway, add `Environment=BACKLOG_HOME=%h/.local/share/backlog` and
+If the machine also has a system `backlogd`, add
+`Environment=BACKLOG_HOME=%h/.local/share/backlog` and
 `Environment=BACKLOG_SOCKET=%t/backlogd.sock` to the unit and export the same
-`BACKLOG_SOCKET` in your shell; otherwise the CLI will talk to the shared one.
+`BACKLOG_SOCKET` in your shell; otherwise the CLI selects the service-account
+socket first and is denied.
 
-As above, uncomment `Environment=PATH=...` if your scripts need tools by bare
-name.
+Uncomment `Environment=PATH=...` if your scripts need tools by bare name.
 
 ### 3. Enable, start, verify
 
@@ -276,7 +198,7 @@ wins:
 1. `--socket PATH` on the command line.
 2. `BACKLOG_SOCKET`.
 3. `/run/backlog/backlogd.sock` (`/usr/local/var/run/backlogd.sock` on macOS),
-   if its directory exists: the machine-wide daemon.
+   if its directory exists: a service-account daemon, accessible only to its UID.
 4. `$XDG_RUNTIME_DIR/backlogd.sock`, else `/tmp/backlogd-<uid>.sock`: a
    per-user daemon.
 
@@ -290,7 +212,7 @@ The daemon listens on the same path by the same rule (`--listen` instead of
 4. `$XDG_DATA_HOME/backlog`, normally `~/.local/share/backlog`.
 
 The data directory and database are created `0700` and `0600`; only the
-daemon reads them. The socket is `0660`, group-owned by whoever may submit.
+daemon reads them. The socket is `0600` and the daemon also verifies peer UID.
 
 ## Restarting, upgrading, and removing
 
@@ -367,12 +289,12 @@ not delete the `backlog` account.
 | Symptom | Check |
 | --- | --- |
 | `backlogd is not running (no daemon at ...)` | Exactly that, or the CLI is looking at a different socket than the daemon listens on. Check the service status; compare `BACKLOG_SOCKET` and `--socket` between the service and your shell. Exit code 3. |
-| `cannot connect to backlogd at /run/backlog/backlogd.sock: permission denied` | You are not in `gpu-users`, or have not logged in again since being added. `id -nG`. |
+| `cannot connect to backlogd at /run/backlog/backlogd.sock: permission denied` | That socket belongs to the dedicated service account. Use your per-user daemon and set `BACKLOG_SOCKET`. |
 | `another backlogd holds .../backlog.db.lock` | A second daemon on the same database, often a foreground one left from testing. Stop it. |
 | `reserved unavailable` or `reserved restarted` in the service log, repeating | `reserved` is down or its socket is elsewhere. Run `reserve-status` as the daemon's account with the unit's `RESERVED_SOCKET`. The unit retries every 5 s until it is back. |
-| Every task fails with exit 126 at once | The type's working directory does not exist or is not readable by the daemon's account, or its requirements no longer parse against the current `reserved`. `backlog task logs <id>` names which. |
+| Every task fails with exit 126 at once | Check `backlog task logs <id>`: the working directory may be missing, requirements invalid, or the submission UID may not match the daemon's UID (including legacy unknown UIDs). |
 | Tasks fail with exit 127 | The command is not on the daemon's `PATH`. Set `Environment=PATH=` (systemd) or `--env PATH=` (launchd), or use `--venv` or an absolute path in the script. |
-| Tasks write files you cannot edit | On the shared install they belong to `backlog:gpu-users`, mode `0660`. Use a setgid project directory, or `chmod g+w`. |
+| Tasks write files you cannot edit | Jobs run as the account that owns the daemon. Check which daemon and `BACKLOG_SOCKET` you are using. |
 | Tasks sit pending while hardware is idle | The head of the queue does not fit the declared capacity at all (`reserve-status` versus the type's requirements). Scheduling is strict priority and does not skip the head. |
 | `203/EXEC` or the agent exits repeatedly | The venv's interpreter moved or its base Python was removed. Recreate the venv at the same path and reinstall. |
 | `database schema N is newer than this backlog` | The venv is older than the database. Upgrade it. |

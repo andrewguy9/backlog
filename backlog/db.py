@@ -412,18 +412,31 @@ def head(conn) -> Task | None:
 
 
 def batch_mates(conn, head_task: Task, limit: int | None) -> list[Task]:
-    """Pending tasks that may share the head's invocation (7.4)."""
+    """Pending tasks of the same submitter that may share an invocation (7.4)."""
     if head_task.solo or limit == 0:
         return []
     sql = (
-        "SELECT * FROM tasks WHERE state='pending' AND type = :type AND cwd = :cwd AND priority = :priority"
-        " AND solo=0 AND rowid > :rowid ORDER BY rowid ASC"
+        "SELECT t.* FROM tasks AS t JOIN submissions AS s ON s.id = t.submission"
+        " WHERE t.state='pending' AND t.type = :type AND t.cwd = :cwd AND t.priority = :priority"
+        " AND s.uid = (SELECT uid FROM submissions WHERE id = :submission)"
+        " AND t.solo=0 AND t.rowid > :rowid ORDER BY t.rowid ASC"
     )
-    params = {"type": head_task.type, "cwd": head_task.cwd, "priority": head_task.priority, "rowid": head_task.rowid}
+    params = {"type": head_task.type, "cwd": head_task.cwd, "priority": head_task.priority,
+              "submission": head_task.submission, "rowid": head_task.rowid}
     if limit is not None:
         sql += " LIMIT :limit"
         params["limit"] = limit
     return [Task.from_row(r) for r in conn.execute(sql, params)]
+
+
+def batch_submitter_uids(conn, batch: list[Task]) -> dict[int, int]:
+    """Get each task's owner from its submission immediately before launch."""
+    q, params = _in("rowid", (t.rowid for t in batch))
+    rows = conn.execute(
+        "SELECT t.rowid, s.uid FROM tasks AS t JOIN submissions AS s ON s.id = t.submission"
+        f" WHERE t.rowid IN {q} AND t.state='pending'", params,
+    )
+    return {row["rowid"]: row["uid"] for row in rows}
 
 
 def claim(conn, batch: list[Task], pid: int, log: str) -> bool:

@@ -54,7 +54,7 @@ def test_units_survive_a_slow_reserved_restart(path):
     assert "Wants=reserved.socket" in unit and "Requires=reserved.service" not in unit
 
 
-def test_system_unit_shares_the_queue_with_submitters():
+def test_system_unit_uses_dedicated_account():
     unit = open(SYSTEM_UNIT).read()
     assert "User=backlog" in unit and "Group=gpu-users" in unit
     assert "UMask=0077" in unit

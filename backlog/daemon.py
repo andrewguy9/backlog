@@ -114,6 +114,15 @@ class Shell:
 
         match cmd:
             case ReserveAndSpawn(t, batch):
+                # Single-user policy: the daemon only spawns as itself.
+                # A database may contain submissions created under another
+                # daemon user (or legacy rows with uid=-1); never execute
+                # those with our identity.
+                owners = db.batch_submitter_uids(self.conn, list(batch))
+                if any(owners.get(task.rowid) != os.geteuid() for task in batch):
+                    note = "submission uid does not match daemon uid; refusing to launch"
+                    log = runner.spawn_log(self.dbpath, batch[0], [], note)
+                    return [SpawnFailed(batch, 126, log)]
                 try:
                     res = runner.launch(t, list(batch), self.dbpath, self.socket_path, trace=self.trace, err=self.err)
                 except sdk.DaemonNotRunningError as exc:

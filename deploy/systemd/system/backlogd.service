@@ -1,5 +1,5 @@
 [Unit]
-Description=backlog task daemon (machine-wide queue)
+Description=backlog task daemon (dedicated service account)
 # The machine-wide reserved is socket-activated; its service may be inactive.
 Wants=reserved.socket
 After=reserved.socket
@@ -10,8 +10,8 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 ExecStart=/opt/backlog/venv/bin/python -m backlog.daemon
-# Every task runs as this account. Its primary group is the one that may
-# submit (reserved's gpu-users): the socket below is created with that group.
+# Only this account may submit or run jobs. gpu-users grants access to
+# reserved; it does not grant access to backlogd's socket.
 User=backlog
 Group=gpu-users
 # Nothing but the daemon touches the database or the logs.
@@ -19,8 +19,7 @@ UMask=0077
 StateDirectory=backlog
 StateDirectoryMode=0700
 Environment=BACKLOG_HOME=/var/lib/backlog
-# The CLI reaches the daemon only through this socket, mode 0660 backlog:gpu-users.
-# The daemon learns who is calling from the kernel (SO_PEERCRED).
+# The socket is mode 0600; backlogd also checks SO_PEERCRED before reading.
 RuntimeDirectory=backlog
 RuntimeDirectoryMode=0750
 Environment=BACKLOG_SOCKET=/run/backlog/backlogd.sock

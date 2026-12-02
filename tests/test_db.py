@@ -81,6 +81,16 @@ def test_head_batch_and_claim(conn):
     assert all(x.state == State.IN_PROGRESS and x.pid == 123 for x in claimed)
 
 
+def test_batch_mates_keep_submission_uid_even_across_submissions(conn):
+    t = make_type("t", max_args=4)
+    db.put_type(conn, t, False)
+    db.create_submission(conn, t, "/a", [["head"]], uid=101)
+    db.create_submission(conn, t, "/a", [["other"]], uid=202)
+    db.create_submission(conn, t, "/a", [["same"]], uid=101)
+    head = db.head(conn)
+    assert [task.args for task in db.batch_mates(conn, head, None)] == [["same"]]
+
+
 def test_priority_and_solo_rules(conn):
     hi = make_type("hi", priority=10, max_args=5)
     lo = make_type("lo", priority=0)
