@@ -9,7 +9,6 @@ server, not from the caller, and every query is scoped to that owner.
 
 from __future__ import annotations
 
-import dataclasses
 import glob
 import os
 from collections.abc import Iterable
@@ -79,7 +78,7 @@ class LocalStore:
 
     # -- the ones that stamp the owner or touch files
     def put_type(self, t, replace):
-        return db.put_type(self.conn, dataclasses.replace(t, uid=self.uid), replace)
+        return db.put_type(self.conn, t, replace, uid=self.uid)
 
     def create_submission(self, t, cwd, tasks):
         return db.create_submission(self.conn, t, cwd, tasks, uid=self.uid, user=policy.username(self.uid))
@@ -94,7 +93,7 @@ class LocalStore:
             if t.log:
                 candidates.add(t.log)
             candidates.update(glob.glob(paths.log_path(self.dbpath, t.id, "*")))
-        for p in candidates - db.logs_in_use(self.conn, candidates):
+        for p in candidates - db.logs_in_use(self.conn, candidates, uid=self.uid):
             try:
                 os.remove(p)
             except FileNotFoundError:

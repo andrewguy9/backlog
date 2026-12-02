@@ -520,7 +520,8 @@ Options:
    the fd open for the process lifetime; the OS releases it on any exit,
    including a crash.
 3. Open the database, apply schema, check version.
-4. Startup sweep in one transaction: every `in_progress` task becomes
+4. Startup sweep in one transaction: each `in_progress` task owned by the
+   daemon's uid becomes
    `failure` with `exit_code NULL`, `signal NULL`, `pid NULL`,
    `finished_at now`, and a line is appended to each affected task's `log`
    file: `backlogd: orphaned by daemon restart`.
@@ -615,7 +616,7 @@ capacity came back.
 
 ```sql
 SELECT * FROM tasks
-WHERE state = 'pending'
+WHERE state = 'pending' AND uid = :uid
 ORDER BY priority DESC, rowid ASC
 LIMIT 1;
 ```
@@ -633,9 +634,10 @@ LIMIT ?;          -- tasks_per_invocation - 1, or no LIMIT with -m
 high-priority head could sweep up low-priority tasks ahead of other
 high-priority work. Add `AND priority = ?` to the second query.
 
-**Decision:** batch-mates share the head's `uid`. A batch is one process with
-one identity, so its members must have one owner; the policy (8.0) then
-judges the whole batch at once.
+**Decision:** the head, type, mates, claim, completion, failure, cancellation
+checks and startup sweep all use the daemon's uid. Foreign and legacy rows
+remain untouched. A batch is one process with one identity, so its members
+must have one owner; the launch policy (8.0) then checks the batch again.
 
 **Solo tasks.** If the head has `solo = 1`, the batch is the head alone and
 the second query is skipped. The second query also carries `AND solo = 0`,
@@ -666,7 +668,7 @@ keeps the invariant that a running process always corresponds to
 | Step | Event or command | On failure |
 |------|------------------|------------|
 | 1 | shell reads the view: head, type, mates | nothing |
-| 2 | `update` on `Tick`: `select_batch` applies the policy (8.0), 6.4 and `fit_batch` | type gone, type or any task not owned by the daemon's uid, or head alone too big: `FailPending(126)`; the resulting `PendingFailed` tries the next head |
+| 2 | `update` on `Tick`: `select_batch` applies the policy (8.0), 6.4 and `fit_batch` | type gone or not owned by the daemon, an inconsistent task owner, or head alone too big: `FailPending(126)`; the resulting `PendingFailed` tries the next owned head |
 | 3 | command `ReserveAndSpawn`: `runner.launch` enters `with Reservation(...)` | `ReservationError` (not daemon-gone): event `Refused`, wait for a tick or a child exit. `DaemonNotRunningError`: event `ReservedGone`, fatal (7.7) |
 | 4 | open log, `reservation.popen(...)` | `FileNotFoundError`: event `SpawnFailed(127)`. `PermissionError`/`OSError`: `SpawnFailed(126)` |
 | 5 | leave the `with`; event `Launched(batch, pid, log)` | nothing; the child now holds the only lease copy |
@@ -834,7 +836,9 @@ implements them on the daemon side over `db` and the logs directory;
 and arguments. `create_submission` and `put_type` on `LocalStore` take the
 owner's uid from the connection, so a client calling with `uid=` gets a
 `TypeError` back, and every `LocalStore` method passes that uid down to `db`
-so a caller sees and touches only its own types, submissions and tasks.
+so a caller sees and touches only its own types, submissions and tasks. A
+submission re-reads its type under that uid inside the write transaction;
+the client-supplied `Type` cannot designate a foreign type or set priority.
 
 **Wire format** (`protocol.py`): newline-delimited JSON over a stream socket.
 Request `{"id", "v", "method", "args", "kwargs"}`, response `{"id", "result"}`
@@ -862,15 +866,16 @@ database or a process, and applied at three points:
    daemon_uid)` is true only for the daemon's own uid. Anyone else is closed
    before a byte is read, and the daemon logs who it was. The socket is
    `0600` as well, so in practice another user never gets that far.
-2. *Scope*, in `store.LocalStore`: every query carries the caller's uid,
-   which after admission is the daemon's own. Rows with another owner, or
-   with none, are invisible and untouchable through the socket.
+2. *Scope*, in `store.LocalStore` and the daemon's database access: every
+   request and every scheduler read or state transition carries the daemon's
+   uid. Rows with another owner, or with none, are invisible to the caller
+   and are neither selected nor modified by the daemon, even during startup.
 3. *Launch*, in `machine.select_batch`: `policy.launch_refusal(batch, type,
    daemon_uid)` must return nothing before a `ReserveAndSpawn` is issued. A
-   type or task owned by anyone else, or by nobody (`uid = -1`), fails with
-   `FailPending(126)` and a note saying whose it was. This is what protects a
-   daemon pointed at a database it did not write: nothing in it runs with
-   this user's identity. The shell never decides; it performs and logs.
+   selected type or task with an inconsistent owner fails with
+   `FailPending(126)` and a note saying whose it was. A daemon pointed at a
+   database it did not write sees no foreign work and leaves it untouched.
+   The shell never decides; it performs and logs.
 
 `policy.daemon_uid()` is the one source of who the daemon is; the shell asks
 it once at startup and puts the answer on the `Machine`. Any later policy

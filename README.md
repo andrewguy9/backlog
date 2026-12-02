@@ -585,13 +585,15 @@ prefix works.
 ## Daemon
 
 `backlogd` runs from the command line, as you, for as long as its terminal
-does. It serves one user: the **single-user policy** has two checks. The
+does. It serves one user: the **single-user policy** has three checks. The
 daemon accepts a socket connection only from its own uid, which it reads from
-the kernel's peer credentials, and it launches a batch only if the type and
-every task in it are owned by that same uid. The CLI cannot name an identity
-in a request; owners are recorded by the daemon from the connection. A type
-or task owned by anyone else, or by nobody, fails with exit 126 instead of
-running. Other policies may follow; none are implemented. See
+the kernel's peer credentials. The scheduler and every job-state operation
+select only that uid's rows, including the startup sweep; other users' work
+is left untouched. Before launching, the daemon also checks that the type
+and every task in the batch have its uid. The CLI cannot name an identity in
+a request; owners are recorded by the daemon from the connection. An owned
+task referencing a missing or foreign type fails with exit 126. Other
+policies may follow; none are implemented. See
 [INSTALL.md](INSTALL.md).
 
 Tasks are recorded in a local sqlite file and move through a state machine:

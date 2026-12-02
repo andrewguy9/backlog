@@ -74,9 +74,9 @@ def test_schema_v1_migrates_to_current(tmp_path):
     conn = db.open_db(dbp)
     assert conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == str(db.SCHEMA_VERSION)
     # rows from before owners existed have no owner, and so belong to nobody:
-    # invisible through a scoped Store, visible to the scheduler, which refuses them
+    # Legacy rows remain untouched and invisible to every known user.
     assert tuple(conn.execute("SELECT uid, user FROM submissions WHERE id='s'").fetchone()) == (-1, "")
     assert db.get_task(conn, "k", uid=UID) is None
-    head = db.head(conn)
-    assert head.uid == -1 and db.head_type(conn, head).uid == -1
+    assert db.head(conn, uid=UID) is None
+    assert conn.execute("SELECT uid FROM tasks WHERE id='k'").fetchone()[0] == -1
     conn.close()

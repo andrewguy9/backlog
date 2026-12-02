@@ -176,13 +176,13 @@ def list_types(conn, *, uid: int) -> list[Type]:
     return [Type.from_row(r) for r in conn.execute(f"SELECT * FROM types WHERE 1=1{scope} ORDER BY name", more)]
 
 
-def put_type(conn, t: Type, replace: bool) -> bool:
+def put_type(conn, t: Type, replace: bool, *, uid: int) -> bool:
     """Insert or, with replace, update. Returns True if an existing type was replaced.
-    The owner is `t.uid`; a name another owner holds is refused outright."""
+    A name another owner holds is refused outright."""
     with write(conn):
         row = conn.execute("SELECT uid FROM types WHERE name = :name", {"name": t.name}).fetchone()
         exists = row is not None
-        if exists and row["uid"] != t.uid:
+        if exists and row["uid"] != uid:
             raise DbError(f"type {t.name!r} belongs to another user")
         if exists and not replace:
             raise DbError(f"type {t.name!r} exists; use --replace")
@@ -192,13 +192,13 @@ def put_type(conn, t: Type, replace: bool) -> bool:
             {
                 "name": t.name, "requirements": t.requirements, "script": dumps(t.script), "arity": t.arity,
                 "priority": t.priority, "max_args": t.max_args, "fill": int(t.fill), "venv": t.venv,
-                "uid": t.uid, "created_at": t.created_at,
+                "uid": uid, "created_at": t.created_at,
             },
         )
         if exists:
             conn.execute(
                 "UPDATE tasks SET priority = :priority WHERE type = :type AND state = 'pending' AND uid = :uid",
-                {"priority": t.priority, "type": t.name, "uid": t.uid},
+                {"priority": t.priority, "type": t.name, "uid": uid},
             )
         return exists
 
@@ -212,6 +212,10 @@ def create_submission(conn, t: Type, cwd: str, tasks: list[list[str]], *, uid: i
     sid = str(uuid.uuid4())
     ts = now()
     with write(conn):
+        # A Type is sent over the socket and can be forged or stale. Resolve it
+        # under this owner's identity before inserting anything, and use the
+        # database's priority rather than the client's copy.
+        owned_type = require_type(conn, t.name, uid=uid)
         conn.execute(
             "INSERT INTO submissions (id, type, cwd, uid, user, created_at)"
             " VALUES (:id, :type, :cwd, :uid, :user, :created_at)",
@@ -223,7 +227,7 @@ def create_submission(conn, t: Type, cwd: str, tasks: list[list[str]], *, uid: i
             [
                 {
                     "id": str(uuid.uuid4()), "submission": sid, "type": t.name, "args": dumps(args), "cwd": cwd,
-                    "state": str(State.PENDING), "priority": t.priority, "uid": uid, "submitted_at": ts,
+                    "state": str(State.PENDING), "priority": owned_type.priority, "uid": uid, "submitted_at": ts,
                 }
                 for args in tasks
             ],
@@ -245,7 +249,7 @@ def list_submissions(conn, type_name: str | None = None, *, uid: int) -> list[sq
                COUNT(t.rowid) AS total,
                SUM(t.state IN ('success','failure','cancelled')) AS done,
                SUM(t.state IN ('failure','cancelled')) AS failed
-        FROM submissions s LEFT JOIN tasks t ON t.submission = s.id
+        FROM submissions s LEFT JOIN tasks t ON t.submission = s.id AND t.uid = s.uid
         WHERE 1=1{scope} {{type}}
         GROUP BY s.id HAVING total > 0
         ORDER BY s.created_at DESC, s.rowid DESC
@@ -255,8 +259,8 @@ def list_submissions(conn, type_name: str | None = None, *, uid: int) -> list[sq
     return conn.execute(sql.format(type="AND s.type = :type"), {"type": type_name, **params}).fetchall()
 
 
-def _delete_empty_submissions(conn) -> None:
-    conn.execute("DELETE FROM submissions WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE tasks.submission = submissions.id)")
+def _delete_empty_submissions(conn, *, uid: int) -> None:
+    conn.execute("DELETE FROM submissions WHERE uid = :uid AND NOT EXISTS (SELECT 1 FROM tasks WHERE tasks.submission = submissions.id)", {"uid": uid})
 
 
 # ---------------------------------------------------------------- ids
@@ -319,12 +323,12 @@ def get_task(conn, task_id: str, *, uid: int) -> Task | None:
     return Task.from_row(r) if r else None
 
 
-def tasks_by_rowid(conn, rowids: Iterable[int]) -> list[Task]:
+def tasks_by_rowid(conn, rowids: Iterable[int], *, uid: int) -> list[Task]:
     rowids = list(rowids)
     if not rowids:
         return []
     q, params = _in("rowid", rowids)
-    return [Task.from_row(r) for r in conn.execute(f"SELECT * FROM tasks WHERE rowid IN {q} ORDER BY rowid", params)]
+    return [Task.from_row(r) for r in conn.execute(f"SELECT * FROM tasks WHERE rowid IN {q} AND uid = :uid ORDER BY rowid", {**params, "uid": uid})]
 
 
 def finished_tasks(conn, ids: Iterable[str], *, uid: int) -> list[Task]:
@@ -373,17 +377,17 @@ def clear(conn, selector: Selector, states: Iterable[State] | None, *, uid: int)
         victims = tasks(conn, selector, states, uid=uid)
         if victims:
             q, params = _in("rowid", (t.rowid for t in victims))
-            conn.execute(f"DELETE FROM tasks WHERE rowid IN {q}", params)
-        _delete_empty_submissions(conn)
+            conn.execute(f"DELETE FROM tasks WHERE rowid IN {q} AND uid = :uid", {**params, "uid": uid})
+        _delete_empty_submissions(conn, uid=uid)
     return victims
 
 
-def logs_in_use(conn, paths: Iterable[str]) -> set[str]:
+def logs_in_use(conn, paths: Iterable[str], *, uid: int) -> set[str]:
     paths = list(paths)
     if not paths:
         return set()
     q, params = _in("log", paths)
-    return {r["log"] for r in conn.execute(f"SELECT log FROM tasks WHERE log IN {q}", params)}
+    return {r["log"] for r in conn.execute(f"SELECT log FROM tasks WHERE log IN {q} AND uid = :uid", {**params, "uid": uid})}
 
 
 def resubmit_rows(conn, victims: list[Task], batch: bool, *, uid: int) -> None:
@@ -446,44 +450,44 @@ def cancel(conn, selector: Selector, states: Iterable[State] | None, *, uid: int
 # ---------------------------------------------------------------- daemon
 
 
-def head(conn) -> Task | None:
-    r = conn.execute("SELECT * FROM tasks WHERE state='pending' ORDER BY priority DESC, rowid ASC LIMIT 1").fetchone()
+def head(conn, *, uid: int) -> Task | None:
+    r = conn.execute("SELECT * FROM tasks WHERE state='pending' AND uid = :uid ORDER BY priority DESC, rowid ASC LIMIT 1", {"uid": uid}).fetchone()
     return Task.from_row(r) if r else None
 
 
-def head_type(conn, head_task: Task) -> Type | None:
-    """The head's type as the scheduler sees it: whoever owns it. The machine
-    refuses a type the daemon does not own (policy.launch_refusal); reading it
-    here, owner and all, is what lets the refusal say whose it was."""
-    r = conn.execute("SELECT * FROM types WHERE name = :name", {"name": head_task.type}).fetchone()
+def head_type(conn, head_task: Task, *, uid: int) -> Type | None:
+    """Find only a type owned by this daemon for its pending task."""
+    if head_task.uid != uid:
+        return None
+    r = conn.execute("SELECT * FROM types WHERE name = :name AND uid = :uid", {"name": head_task.type, "uid": uid}).fetchone()
     return Type.from_row(r) if r else None
 
 
-def batch_mates(conn, head_task: Task, limit: int | None) -> list[Task]:
+def batch_mates(conn, head_task: Task, limit: int | None, *, uid: int) -> list[Task]:
     """Pending tasks that may share the head's invocation (7.4): same type,
     cwd, priority and owner. One process has one identity, so a batch does."""
-    if head_task.solo or limit == 0:
+    if head_task.uid != uid or head_task.solo or limit == 0:
         return []
     sql = (
         "SELECT * FROM tasks WHERE state='pending' AND type = :type AND cwd = :cwd AND priority = :priority"
         " AND uid = :uid AND solo=0 AND rowid > :rowid ORDER BY rowid ASC"
     )
     params = {"type": head_task.type, "cwd": head_task.cwd, "priority": head_task.priority,
-              "uid": head_task.uid, "rowid": head_task.rowid}
+              "uid": uid, "rowid": head_task.rowid}
     if limit is not None:
         sql += " LIMIT :limit"
         params["limit"] = limit
     return [Task.from_row(r) for r in conn.execute(sql, params)]
 
 
-def claim(conn, batch: list[Task], pid: int, log: str) -> bool:
+def claim(conn, batch: list[Task], pid: int, log: str, *, uid: int) -> bool:
     """pending -> in_progress for every row of the batch. False if any row moved."""
     q, params = _in("rowid", (t.rowid for t in batch))
     with write(conn):
         n = conn.execute(
             "UPDATE tasks SET state='in_progress', pid = :pid, log = :log, started_at = :started_at"
-            f" WHERE rowid IN {q} AND state='pending'",
-            {"pid": pid, "log": log, "started_at": now(), **params},
+            f" WHERE rowid IN {q} AND state='pending' AND uid = :uid",
+            {"pid": pid, "log": log, "started_at": now(), **params, "uid": uid},
         ).rowcount
         if n != len(batch):
             raise _Rollback
@@ -494,14 +498,14 @@ class _Rollback(Exception):
     pass
 
 
-def try_claim(conn, batch: list[Task], pid: int, log: str) -> bool:
+def try_claim(conn, batch: list[Task], pid: int, log: str, *, uid: int) -> bool:
     try:
-        return claim(conn, batch, pid, log)
+        return claim(conn, batch, pid, log, uid=uid)
     except _Rollback:
         return False
 
 
-def finish(conn, outcomes: list[tuple[Task, State, int | None, int | None]]) -> None:
+def finish(conn, outcomes: list[tuple[Task, State, int | None, int | None]], *, uid: int) -> None:
     """Write (task, new_state, exit_code, signal) for every member of a reaped batch."""
     ts = now()
     with write(conn):
@@ -510,18 +514,18 @@ def finish(conn, outcomes: list[tuple[Task, State, int | None, int | None]]) -> 
             if state == State.PENDING:
                 conn.execute(
                     "UPDATE tasks SET state='pending', pid=NULL, started_at=NULL, cancel_requested=0"
-                    " WHERE rowid = :rowid AND state='in_progress'",
-                    {"rowid": t.rowid},
+                    " WHERE rowid = :rowid AND state='in_progress' AND uid = :uid",
+                    {"rowid": t.rowid, "uid": uid},
                 )
             else:
                 conn.execute(
                     "UPDATE tasks SET state = :state, exit_code = :exit_code, signal = :signal, pid=NULL,"
-                    " finished_at = :finished_at, cancel_requested=0 WHERE rowid = :rowid AND state='in_progress'",
-                    {"state": str(state), "exit_code": exit_code, "signal": sig, "finished_at": ts, "rowid": t.rowid},
+                    " finished_at = :finished_at, cancel_requested=0 WHERE rowid = :rowid AND state='in_progress' AND uid = :uid",
+                    {"state": str(state), "exit_code": exit_code, "signal": sig, "finished_at": ts, "rowid": t.rowid, "uid": uid},
                 )
 
 
-def fail_pending(conn, batch: list[Task], exit_code: int, log: str | None) -> None:
+def fail_pending(conn, batch: list[Task], exit_code: int, log: str | None, *, uid: int) -> None:
     """pending -> failure directly, for a launch that never produced a process (126/127)."""
     ts = now()
     with write(conn):
@@ -529,24 +533,24 @@ def fail_pending(conn, batch: list[Task], exit_code: int, log: str | None) -> No
             conn.execute(
                 "UPDATE tasks SET state='failure', exit_code = :exit_code, signal=NULL, pid=NULL,"
                 " log = COALESCE(:log, log), started_at = :ts, finished_at = :ts"
-                " WHERE rowid = :rowid AND state='pending'",
-                {"exit_code": exit_code, "log": log, "ts": ts, "rowid": t.rowid},
+                " WHERE rowid = :rowid AND state='pending' AND uid = :uid",
+                {"exit_code": exit_code, "log": log, "ts": ts, "rowid": t.rowid, "uid": uid},
             )
 
 
-def cancel_requested_rowids(conn) -> set[int]:
-    return {r["rowid"] for r in conn.execute("SELECT rowid FROM tasks WHERE state='in_progress' AND cancel_requested=1")}
+def cancel_requested_rowids(conn, *, uid: int) -> set[int]:
+    return {r["rowid"] for r in conn.execute("SELECT rowid FROM tasks WHERE state='in_progress' AND cancel_requested=1 AND uid = :uid", {"uid": uid})}
 
 
-def sweep_orphans(conn) -> list[Task]:
+def sweep_orphans(conn, *, uid: int) -> list[Task]:
     """in_progress -> failure with no exit code, at daemon startup."""
     ts = now()
     with write(conn):
-        orphans = [Task.from_row(r) for r in conn.execute("SELECT * FROM tasks WHERE state='in_progress'")]
+        orphans = [Task.from_row(r) for r in conn.execute("SELECT * FROM tasks WHERE state='in_progress' AND uid = :uid", {"uid": uid})]
         conn.execute(
             "UPDATE tasks SET state='failure', exit_code=NULL, signal=NULL, pid=NULL, finished_at = :finished_at,"
-            " cancel_requested=0 WHERE state='in_progress'",
-            {"finished_at": ts},
+            " cancel_requested=0 WHERE state='in_progress' AND uid = :uid",
+            {"finished_at": ts, "uid": uid},
         )
     return orphans
 

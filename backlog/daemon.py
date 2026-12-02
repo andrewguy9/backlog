@@ -82,7 +82,7 @@ class Shell:
     # ------------------------------------------------------------ startup
 
     def sweep(self) -> None:
-        orphans = db.sweep_orphans(self.conn)
+        orphans = db.sweep_orphans(self.conn, uid=self.state.uid)
         for t in orphans:
             if t.log:
                 try:
@@ -99,13 +99,13 @@ class Shell:
     # ------------------------------------------------------------- view
 
     def view(self) -> View:
-        head = db.head(self.conn)
-        head_type = db.head_type(self.conn, head) if head else None
+        head = db.head(self.conn, uid=self.state.uid)
+        head_type = db.head_type(self.conn, head, uid=self.state.uid) if head else None
         limit = mates_limit(head, head_type)
-        mates = tuple(db.batch_mates(self.conn, head, None if limit < 0 else limit)) if limit else ()
+        mates = tuple(db.batch_mates(self.conn, head, None if limit < 0 else limit, uid=self.state.uid)) if limit else ()
         rowids = [t.rowid for r in self.state.running.values() for t in r.tasks]
-        rows = {t.rowid: t for t in db.tasks_by_rowid(self.conn, rowids)} if rowids else {}
-        return View(head, head_type, mates, frozenset(db.cancel_requested_rowids(self.conn)), rows)
+        rows = {t.rowid: t for t in db.tasks_by_rowid(self.conn, rowids, uid=self.state.uid)} if rowids else {}
+        return View(head, head_type, mates, frozenset(db.cancel_requested_rowids(self.conn, uid=self.state.uid)), rows)
 
     # ---------------------------------------------------------- commands
 
@@ -128,14 +128,14 @@ class Shell:
                 _killpg(pid, sig)
                 return []
             case Claim(batch, pid, log_path):
-                ok = db.try_claim(self.conn, list(batch), pid, log_path)
+                ok = db.try_claim(self.conn, list(batch), pid, log_path, uid=self.state.uid)
                 return [Claimed(pid) if ok else ClaimFailed(pid)]
             case Finish(outcomes):
-                db.finish(self.conn, list(outcomes))
+                db.finish(self.conn, list(outcomes), uid=self.state.uid)
                 return []
             case FailPending(batch, exit_code, log_path, note):
                 path = log_path or runner.spawn_log(self.dbpath, batch[0], [], note or "")
-                db.fail_pending(self.conn, list(batch), exit_code, path)
+                db.fail_pending(self.conn, list(batch), exit_code, path, uid=self.state.uid)
                 return [PendingFailed(batch)]
             case Log(msg):
                 self.log(msg)

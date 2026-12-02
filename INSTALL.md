@@ -8,12 +8,15 @@ until the security story around it is settled.
 
 **Single-user policy.** The daemon reads the caller's uid from the kernel on
 every connection and hangs up on anyone who is not the user it runs as. A
-type or a task is owned by the uid that created it, and the daemon runs a
-batch only if the type and every task in it are owned by its own uid. So a
-database written by someone else, or a row left over from before owners were
-recorded, is refused rather than run with your identity. The socket is
-`0600`; the database and logs are `0700`/`0600` and nothing but the daemon
-opens them. Do not run `backlogd` as root: its tasks inherit its privileges.
+type or a task is owned by the uid that created it. The scheduler, startup
+sweep and state changes use the daemon's uid, so another user's rows and
+legacy rows with no owner stay untouched. Each launch also checks that the
+type and all tasks belong to the daemon's uid. A database written by someone
+else therefore supplies no runnable work for this daemon. The socket is
+`0600`; newly created database and log directories are private and nothing
+but the daemon opens them. Keep the database directory private: uid columns
+cannot authenticate rows if another account can directly edit the SQLite
+file. Do not run `backlogd` as root: its tasks inherit its privileges.
 
 ## Prerequisites and source
 
@@ -159,7 +162,7 @@ if you plan to reinstall; it is the queue and its history.
 | `cannot connect to backlogd at ...: permission denied`, or `backlogd closed the connection` | The daemon at that socket is another user's. Its socket is `0600`, and it hangs up on any other uid that gets through and says so in its own output. Check which socket you are talking to. |
 | `another backlogd holds .../backlog.db.lock` | A second daemon on the same database, often one left in another terminal. Stop it. |
 | `reserved unavailable` or `reserved restarted`, then exit 1 | `reserved` is down or its socket is elsewhere. Run `reserve-status` with the same `RESERVED_SOCKET` the daemon had, then start `backlogd` again. |
-| Every task fails with exit 126 at once | `backlog task logs <id>` names which: the working directory is missing, the requirements no longer parse against the current `reserved`, or the type or task is owned by another uid (including rows with no recorded owner). |
+| Tasks fail with exit 126 | `backlog task logs <id>` names which: the working directory is missing, the requirements no longer parse against the current `reserved`, or an owned task references a missing or foreign type. Foreign and legacy tasks remain untouched and invisible. |
 | Tasks fail with exit 127 | The command is not on the daemon's `PATH`. Start `backlogd` from a shell that has it, or use `--venv` or an absolute path in the script. |
 | Tasks sit pending while hardware is idle | The head of the queue does not fit the declared capacity at all (`reserve-status` versus the type's requirements). Scheduling is strict priority and does not skip the head. |
 | `database schema N is newer than this backlog` | The venv is older than the database. Upgrade it. |

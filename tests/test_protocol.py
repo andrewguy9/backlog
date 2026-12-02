@@ -38,7 +38,7 @@ def test_peer_uid_is_the_kernels_answer():
 def test_server_injects_uid_and_ignores_anything_the_client_says(conn, dbpath):
     local = store.LocalStore(conn, dbpath, os.getuid())
     srv = server.Server(local)
-    db.put_type(conn, make_type(), False)
+    db.put_type(conn, make_type(), False, uid=4242)
     # a client cannot pass uid or user: the method does not take them
     resp = protocol.loads(srv.handle(protocol.request(1, "create_submission", [make_type(), "/", [["a"]]], {"uid": 0}), uid=4242))
     assert "error" in resp and "uid" in resp["error"]["message"]

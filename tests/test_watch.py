@@ -26,13 +26,13 @@ class Steps:
 
 
 def finish(conn, task, state, code=None, sig=None):
-    db.try_claim(conn, [task], 9, "/l")
-    db.finish(conn, [(task, state, code, sig)])
+    db.try_claim(conn, [task], 9, "/l", uid=ME)
+    db.finish(conn, [(task, state, code, sig)], uid=ME)
 
 
 def test_submission_watch(conn):
     t = make_type()
-    db.put_type(conn, t, False)
+    db.put_type(conn, t, False, uid=ME)
     sid = db.create_submission(conn, t, "/a", [["a"], ["b"], ["c"]], uid=ME)
     a, b, c = db.tasks(conn, BySubmission(sid), uid=ME)
     finish(conn, a, State.SUCCESS, 0)
@@ -49,7 +49,7 @@ def test_submission_watch(conn):
 
 def test_counter_width_and_exit_cap(conn):
     t = make_type()
-    db.put_type(conn, t, False)
+    db.put_type(conn, t, False, uid=ME)
     sid = db.create_submission(conn, t, "/a", [[str(i)] for i in range(300)], uid=ME)
     for x in db.tasks(conn, BySubmission(sid), uid=ME):
         finish(conn, x, State.FAILURE, 1)
@@ -61,7 +61,7 @@ def test_counter_width_and_exit_cap(conn):
 
 def test_detach(conn):
     t = make_type()
-    db.put_type(conn, t, False)
+    db.put_type(conn, t, False, uid=ME)
     sid = db.create_submission(conn, t, "/a", [["a"]], uid=ME)
     err = io.StringIO()
 
@@ -76,7 +76,7 @@ def test_detach(conn):
 
 def test_type_watch_grows_and_skips_history(conn):
     t = make_type()
-    db.put_type(conn, t, False)
+    db.put_type(conn, t, False, uid=ME)
     old = db.create_submission(conn, t, "/a", [["old"]], uid=ME)
     (o,) = db.tasks(conn, BySubmission(old), uid=ME)
     finish(conn, o, State.SUCCESS, 0)
@@ -103,7 +103,7 @@ def test_type_watch_grows_and_skips_history(conn):
 
 
 def test_type_watch_nothing_pending(conn):
-    db.put_type(conn, make_type(), False)
+    db.put_type(conn, make_type(), False, uid=ME)
     out = io.StringIO()
     assert watch.run(LocalStore(conn, "", ME), ByType("t"), out, sleep=Steps([])) == 0
     assert out.getvalue() == "t: nothing pending\n"
@@ -111,7 +111,7 @@ def test_type_watch_nothing_pending(conn):
 
 def test_type_watch_detach_message(conn):
     t = make_type()
-    db.put_type(conn, t, False)
+    db.put_type(conn, t, False, uid=ME)
     db.create_submission(conn, t, "/a", [["a"]], uid=ME)
     err = io.StringIO()
 

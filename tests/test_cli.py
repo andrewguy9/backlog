@@ -101,10 +101,10 @@ def test_cancel_resubmit_clear(t, dbpath):
     run("task", "create", "--async", "t", "a", "b")
     conn = db.open_db(dbpath)
     a, b = db.tasks(conn, ByType("t"), uid=UID)
-    db.try_claim(conn, [a], 1, "/l")
+    db.try_claim(conn, [a], 1, "/l", uid=UID)
     rc, out, _ = run("task", "cancel", "t")
     assert f"{a.id[:8]}  a  cancel requested" in out and f"{b.id[:8]}  b  cancelled" in out
-    db.finish(conn, [(a, State.CANCELLED, None, 15)])
+    db.finish(conn, [(a, State.CANCELLED, None, 15)], uid=UID)
     rc, out, _ = run("task", "resubmit", b.id[:8])
     assert rc == 0 and "pending (solo)" in out
     rc, out, _ = run("task", "resubmit", "--batch", "t")  # a is cancelled -> pending, not solo
@@ -129,16 +129,16 @@ def test_logs(t, dbpath):
     assert rc == 1 and "no log yet" in err
     p1 = paths.log_path(dbpath, a.id, 11)
     open(p1, "w").write("first run\n")
-    db.try_claim(conn, [a], 11, p1)
-    db.finish(conn, [(a, State.FAILURE, 1, None)])
+    db.try_claim(conn, [a], 11, p1, uid=UID)
+    db.finish(conn, [(a, State.FAILURE, 1, None)], uid=UID)
     rc, out, _ = run("task", "logs", a.id[:8])
     assert out == "first run\n"
     db.resubmit(conn, ByType("t"), None, False, uid=UID)
     p2 = paths.log_path(dbpath, a.id, 12)
     open(p2, "w").write("second run\n")
     os.utime(p1, (1, 1))
-    db.try_claim(conn, [a], 12, p2)
-    db.finish(conn, [(a, State.SUCCESS, 0, None)])
+    db.try_claim(conn, [a], 12, p2, uid=UID)
+    db.finish(conn, [(a, State.SUCCESS, 0, None)], uid=UID)
     rc, out, _ = run("task", "logs", "--all", a.id[:8])
     assert out.index("first run") < out.index("second run")
     assert out.count("==>") == 2
