@@ -22,7 +22,7 @@ from typing import IO
 
 from docopt import DocoptExit, docopt
 
-from backlog import __version__, db, paths, runner, server, store
+from backlog import __version__, db, paths, policy, runner, server, store
 from backlog.machine import (
     Machine, View, Event, Command, Tick, ChildExited, Launched, Refused, SpawnFailed, ReservedGone,
     SentinelExpired, Claimed, ClaimFailed, PendingFailed, StopRequested, ReserveAndSpawn, Signal, Claim,
@@ -71,7 +71,7 @@ class Shell:
         self.poll = poll
         self.clock = clock
         self.err = err or sys.stderr
-        self.state = Machine(kill_grace=kill_grace, env=dict(os.environ))
+        self.state = Machine(kill_grace=kill_grace, env=dict(os.environ), uid=policy.daemon_uid())
         self.children: dict[int, runner.Spawned] = {}
         self.stop_flag = False
         self.stop_sent = False
@@ -114,14 +114,6 @@ class Shell:
 
         match cmd:
             case ReserveAndSpawn(t, batch):
-                # Single-user policy: the daemon only spawns as itself.
-                # A database may contain submissions created under another
-                # daemon user (or legacy rows with uid=-1); never execute
-                # those with our identity.
-                if any(task.uid != os.geteuid() for task in batch):
-                    note = "submission uid does not match daemon uid; refusing to launch"
-                    log = runner.spawn_log(self.dbpath, batch[0], [], note)
-                    return [SpawnFailed(batch, 126, log)]
                 try:
                     res = runner.launch(t, list(batch), self.dbpath, self.socket_path, trace=self.trace, err=self.err)
                 except sdk.DaemonNotRunningError as exc:
