@@ -40,7 +40,9 @@ socket as the only shared surface, and the submitter's uid recorded from the
 kernel. What is missing is the execution identity story and the access rules
 that follow from it.
 
-- [ ] **Decide how tasks run under the submitter's identity.** Unsettled.
+- [ ] **Decide how tasks run under the submitter's identity.** Unsettled;
+      PERMISSIONS.md frames the choice as permission models for security
+      review.
       What is settled: the submitter's uid comes from the kernel (done), and
       whatever execs tasks must only ever do so for an authenticated
       submitter. The daemon execs whatever is in the queue, so any privilege

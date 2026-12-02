@@ -1121,7 +1121,8 @@ to `/etc/systemd/system/`): `User=backlog`, `Group=gpu-users`, `UMask=0077`,
 are the daemon's alone; the socket is `0660 backlog:gpu-users`, so members of
 `gpu-users` may submit, and the daemon records each submitter's uid from the
 kernel (8.0). Every task runs as `backlog`. How tasks might run under the
-submitter's identity is an **open decision** (BACKLOG.md section 2). The
+submitter's identity is an **open decision** (BACKLOG.md section 2;
+PERMISSIONS.md frames the candidates as permission models for review). The
 constraint that is settled: anything that execs a task on behalf of a user
 must do so only for an authenticated submitter, because the daemon runs
 whatever is in the queue and any privilege it holds is otherwise handed to
