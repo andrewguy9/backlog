@@ -115,16 +115,38 @@ one environment variable.
 
 | Item     | Default                                   | Override |
 |----------|-------------------------------------------|----------|
-| data dir | `$XDG_DATA_HOME/backlog` or `~/.local/share/backlog` | `BACKLOG_HOME` |
+| data dir | `/var/lib/backlog` if it exists (machine-wide queue), else `$XDG_DATA_HOME/backlog` or `~/.local/share/backlog` | `BACKLOG_HOME` |
 | database | `<data dir>/backlog.db`                   | `--db` on both commands, or `BACKLOG_DB` |
 | lock     | `<database>.lock`                         | derived from the database path |
 | logs     | `<directory of database>/logs/<task id>.<pid>.log` | derived from the database path |
 
-**Decision:** same default on macOS and Linux. `~/Library/Application Support`
+**Decision:** same per-user default on macOS and Linux. `~/Library/Application Support`
 would be the macOS convention, but one path is easier to document and the
-README already says "the backlog data directory".
+README already says "the backlog data directory". The machine-wide directory
+is `/usr/local/var/backlog` on macOS, for symmetry, though no macOS
+system-service recipe exists.
 
-The CLI creates the data dir and the logs dir on first use with mode 0o700.
+**Decision: the machine-wide directory wins over the per-user one** when both
+could apply. A per-user database gets created by any CLI invocation, so if the
+per-user path were preferred, a user who ran `backlog` once before the shared
+install would silently keep submitting to a private queue no daemon drains.
+`BACKLOG_HOME` is the explicit opt-out for a private queue beside the shared
+one. This is the opposite of reserved's socket order (runtime dir, then
+system) and deliberately so.
+
+**Permissions** (`paths.ensure_dirs`): a private install is created `0700`
+with a `0600` database. If the data directory already exists and is
+group-writable, it is a shared install set up by the installer
+(`backlog:gpu-users 2770`), and the CLI or daemon that first creates the
+database or `logs/` makes them group-writable too (`0660`, `2770`), so the
+first account to run does not lock the others out. sqlite gives `-wal` and
+`-shm` files the database's mode. Existing modes are never changed. The
+daemon runs with `UMask=0007` under the system unit so logs are `0660`.
+
+**Scope** (user's rule): install `backlogd` so that it is accessible to all
+the services or users who need to coordinate to share the hardware. Priority
+is only scheduled across the tasks one daemon sees, so a multi-user box wants
+one queue. Section 10 and INSTALL.md.
 
 ## 4. Data model
 
@@ -155,6 +177,7 @@ CREATE TABLE IF NOT EXISTS submissions (
     id           TEXT PRIMARY KEY,   -- uuid4; the handle task create prints with --async
     type         TEXT NOT NULL REFERENCES types(name),
     cwd          TEXT NOT NULL,
+    user         TEXT NOT NULL DEFAULT '',  -- who ran task create; informational, shown by submission list
     created_at   TEXT NOT NULL
 );
 
@@ -1024,13 +1047,23 @@ characters of the UUID. `progress(done, total)` renders the
 
 ## 10. Service files (`deploy/`) and INSTALL.md
 
-The deployment story mirrors reserved's own: a checked-in systemd user unit, a
-script that renders the launchd plist with absolute paths, and an `INSTALL.md`
-with install, verify, upgrade and remove steps per platform. `backlogd` is
-per-user because it runs the user's commands; there is no system-service
-variant. It talks to either a per-user `reserved` (the default socket
-discovery finds `$XDG_RUNTIME_DIR/reserved.sock`) or the machine-wide one
-(`RESERVED_SOCKET=/var/run/reserved.sock` in the unit).
+The deployment story mirrors reserved's own: checked-in systemd units for a
+machine-wide service and a per-user service, a script that renders the
+launchd plist with absolute paths, and an `INSTALL.md` with install, verify,
+upgrade and remove steps per platform. The scope rule is in section 3: on
+shared hardware, one machine-wide `backlogd` and one queue.
+
+**systemd system unit** (`deploy/systemd/system/backlogd.service`, installed
+to `/etc/systemd/system/`): `User=backlog`, `Group=gpu-users`, `UMask=0007`,
+`StateDirectory=backlog` with `StateDirectoryMode=2770`, and explicit
+`Environment=BACKLOG_HOME=/var/lib/backlog` and
+`Environment=RESERVED_SOCKET=/var/run/reserved.sock`. Every task runs as
+`backlog`; members of `gpu-users` may submit. The trust model is the group,
+exactly as for reserved's socket and the docker group: the CLI writes the
+shared sqlite file directly, so nothing in the database is authenticated, and
+a run-as-submitter mode (root plus setuid per task) is deliberately not
+offered because any group member could then name any account. `submissions.user`
+records who submitted, for display only.
 
 **systemd user unit** (`deploy/systemd/user/backlogd.service`, installed to
 `~/.config/systemd/user/`):
@@ -1076,8 +1109,10 @@ escaping for home directories with spaces or `&`. launchd signals only the
 daemon, so the daemon's own shutdown is what cleans up children on macOS.
 
 `tests/test_deploy.py` checks the renderer's output (paths, escaping, the
-`KeepAlive` shape, `plutil -lint` where available) and that the unit carries
-the three lines above that are easy to lose in an edit.
+`KeepAlive` shape, `plutil -lint` where available) and that both units carry
+the lines above that are easy to lose in an edit. `tests/test_paths.py`
+covers discovery order, the private and shared permission modes, and the
+schema migration from version 1.
 
 ## 11. Tests
 

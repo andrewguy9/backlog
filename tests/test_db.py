@@ -6,7 +6,7 @@ from tests.conftest import make_type
 
 
 def test_schema_and_version(conn):
-    assert conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == "1"
+    assert conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == str(db.SCHEMA_VERSION)
     names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"types", "submissions", "tasks", "meta"} <= names
 

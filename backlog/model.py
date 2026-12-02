@@ -114,6 +114,7 @@ class Submission:
     type: str
     cwd: str
     created_at: str
+    user: str = ""
 
 
 @dataclass(frozen=True)

@@ -1,0 +1,34 @@
+[Unit]
+Description=backlog task daemon (machine-wide queue)
+# The machine-wide reserved is socket-activated; its service may be inactive.
+Wants=reserved.socket
+After=reserved.socket
+# backlogd exits 1 whenever reserved goes away and is restarted below. Do not
+# let a slow reserved restart exhaust systemd's start-rate limit.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/opt/backlog/venv/bin/python -m backlog.daemon
+# Every task runs as this account. Its primary group is the one that may
+# submit (reserved's gpu-users), so the database and logs it creates are
+# readable and writable by submitters; UMask keeps them out of everyone else.
+User=backlog
+Group=gpu-users
+UMask=0007
+# /var/lib/backlog, created backlog:gpu-users 2770 by systemd.
+StateDirectory=backlog
+StateDirectoryMode=2770
+Environment=BACKLOG_HOME=/var/lib/backlog
+Environment=RESERVED_SOCKET=/var/run/reserved.sock
+# Tasks inherit this environment. Add anything your scripts need, e.g.:
+#Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=5
+# SIGTERM to backlogd only; it terminates its own children (README, Daemon).
+# SIGKILL to anything left in the cgroup after the timeout.
+KillMode=mixed
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

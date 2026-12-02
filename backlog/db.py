@@ -21,7 +21,7 @@ from backlog.model import (
     now,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS submissions (
     id           TEXT PRIMARY KEY,
     type         TEXT NOT NULL REFERENCES types(name),
     cwd          TEXT NOT NULL,
+    user         TEXT NOT NULL DEFAULT '',
     created_at   TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS tasks (
@@ -87,14 +88,26 @@ def connect(path: str) -> sqlite3.Connection:
     return conn
 
 
+# version -> statements that bring a database at that version to the next one.
+MIGRATIONS: dict[int, list[str]] = {
+    1: ["ALTER TABLE submissions ADD COLUMN user TEXT NOT NULL DEFAULT ''"],
+}
+
+
 def init(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)  # executescript manages its own transaction
     with write(conn):
         row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-        if row is None:
-            conn.execute("INSERT INTO meta VALUES ('schema_version', :version)", {"version": str(SCHEMA_VERSION)})
-        elif int(row["value"]) > SCHEMA_VERSION:
-            raise SchemaTooNew(f"database schema {row['value']} is newer than this backlog ({SCHEMA_VERSION})")
+        version = int(row["value"]) if row else SCHEMA_VERSION
+        if version > SCHEMA_VERSION:
+            raise SchemaTooNew(f"database schema {version} is newer than this backlog ({SCHEMA_VERSION})")
+        while version < SCHEMA_VERSION:
+            for stmt in MIGRATIONS[version]:
+                conn.execute(stmt)
+            version += 1
+        conn.execute(
+            "INSERT OR REPLACE INTO meta VALUES ('schema_version', :version)", {"version": str(SCHEMA_VERSION)}
+        )
 
 
 def open_db(path: str) -> sqlite3.Connection:
@@ -166,13 +179,13 @@ def put_type(conn, t: Type, replace: bool) -> bool:
 # ---------------------------------------------------------------- submissions
 
 
-def create_submission(conn, t: Type, cwd: str, tasks: list[list[str]]) -> str:
+def create_submission(conn, t: Type, cwd: str, tasks: list[list[str]], user: str = "") -> str:
     sid = str(uuid.uuid4())
     ts = now()
     with write(conn):
         conn.execute(
-            "INSERT INTO submissions (id, type, cwd, created_at) VALUES (:id, :type, :cwd, :created_at)",
-            {"id": sid, "type": t.name, "cwd": cwd, "created_at": ts},
+            "INSERT INTO submissions (id, type, cwd, user, created_at) VALUES (:id, :type, :cwd, :user, :created_at)",
+            {"id": sid, "type": t.name, "cwd": cwd, "user": user, "created_at": ts},
         )
         conn.executemany(
             "INSERT INTO tasks (id, submission, type, args, cwd, state, priority, submitted_at)"
@@ -190,13 +203,13 @@ def create_submission(conn, t: Type, cwd: str, tasks: list[list[str]]) -> str:
 
 def get_submission(conn, sid: str) -> Submission | None:
     r = conn.execute("SELECT * FROM submissions WHERE id = :id", {"id": sid}).fetchone()
-    return Submission(r["id"], r["type"], r["cwd"], r["created_at"]) if r else None
+    return Submission(r["id"], r["type"], r["cwd"], r["created_at"], r["user"]) if r else None
 
 
 def list_submissions(conn, type_name: str | None = None) -> list[sqlite3.Row]:
-    """Rows: id, type, created_at, total, done, failed. Newest first."""
+    """Rows: id, type, user, created_at, total, done, failed. Newest first."""
     sql = """
-        SELECT s.id, s.type, s.created_at,
+        SELECT s.id, s.type, s.user, s.created_at,
                COUNT(t.rowid) AS total,
                SUM(t.state IN ('success','failure','cancelled')) AS done,
                SUM(t.state IN ('failure','cancelled')) AS failed

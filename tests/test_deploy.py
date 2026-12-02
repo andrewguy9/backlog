@@ -8,6 +8,7 @@ import sys
 
 RENDER = os.path.join(os.path.dirname(__file__), "..", "deploy", "launchd", "render_agent.py")
 UNIT = os.path.join(os.path.dirname(__file__), "..", "deploy", "systemd", "user", "backlogd.service")
+SYSTEM_UNIT = os.path.join(os.path.dirname(__file__), "..", "deploy", "systemd", "system", "backlogd.service")
 
 
 def render(*args):
@@ -40,9 +41,23 @@ def test_render_rejects_bad_env(tmp_path):
     assert r.returncode != 0 and "KEY=VALUE" in r.stderr
 
 
-def test_unit_survives_a_slow_reserved_restart():
-    unit = open(UNIT).read()
+import pytest
+
+
+@pytest.mark.parametrize("path", [UNIT, SYSTEM_UNIT])
+def test_units_survive_a_slow_reserved_restart(path):
+    unit = open(path).read()
     assert "StartLimitIntervalSec=0" in unit
     assert "Restart=on-failure" in unit
     assert "KillMode=mixed" in unit
     assert "-m backlog.daemon" in unit
+    assert "Wants=reserved.socket" in unit and "Requires=reserved.service" not in unit
+
+
+def test_system_unit_shares_the_queue_with_submitters():
+    unit = open(SYSTEM_UNIT).read()
+    assert "User=backlog" in unit and "Group=gpu-users" in unit
+    assert "UMask=0007" in unit
+    assert "StateDirectory=backlog" in unit and "StateDirectoryMode=2770" in unit
+    assert "Environment=BACKLOG_HOME=/var/lib/backlog" in unit
+    assert "Environment=RESERVED_SOCKET=/var/run/reserved.sock" in unit

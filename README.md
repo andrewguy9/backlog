@@ -233,7 +233,7 @@ total in the progress counter grows as work arrives. Use it when several
 submissions are in flight and you want to know when the machine is done.
 
 Lost a submission id? `backlog submission list [<type>]` prints every
-submission, newest first, with its type, creation time and progress.
+submission, newest first, with its type, submitter, creation time and progress.
 
 `Ctrl-C` in a watcher detaches. It never cancels work, because the daemon
 owns the processes and the watcher is only a reader. The watcher prints the
@@ -397,10 +397,12 @@ run's log and `--all` prints every run. Tasks in a batch share one log file.
 ## Installation
 
 backlog is a Python package with three dependencies: `docopt-ng`, `reserved`
-and `parsemonad`. `backlogd` is a per-user daemon, since it runs your commands
-in your directories with your environment. [INSTALL.md](INSTALL.md) has the
-full recipe for a Linux systemd user service and a macOS launchd agent, with
-verification, upgrade and removal steps. The short version:
+and `parsemonad`. Install `backlogd` so that everyone who shares the hardware
+submits to the same queue: priority is only scheduled across the tasks one
+daemon can see. [INSTALL.md](INSTALL.md) has the recipes, a machine-wide
+systemd service for shared boxes and a per-user systemd service or launchd
+agent for single-user ones, each with verification, upgrade and removal
+steps. The short, per-user version:
 
 ```bash
 python3 -m venv ~/.local/share/backlog/venv
@@ -410,8 +412,8 @@ export PATH="$HOME/.local/share/backlog/venv/bin:$PATH"
 
 Run `backlogd` on the machine that runs `reserved`, pointed at the same
 socket. The CLI and the daemon find each other through the database path:
-`BACKLOG_HOME` (default `~/.local/share/backlog`), `BACKLOG_DB`, or `--db` on
-either command.
+`--db` on either command, else `BACKLOG_DB` or `BACKLOG_HOME`, else the
+machine-wide `/var/lib/backlog` if it exists, else `~/.local/share/backlog`.
 
 ## Command reference
 
@@ -554,12 +556,14 @@ backlog submission list [<type>]
 Lists submissions, newest first, optionally for one type:
 
 ```
-7d3e9b1a  transcribe  2026-12-02 14:03  98/100  1 failed
-a41c0f77  upscale     2026-12-02 13:50  40/40   0 failed
+7d3e9b1a  transcribe  andrew  2026-12-02 14:03  98/100  1 failed
+a41c0f77  upscale     maria   2026-12-02 13:50  40/40   0 failed
 ```
 
-The columns are the short submission id, type, creation time, finished
-tasks over total, and the failed count (cancelled tasks count as failed).
+The columns are the short submission id, type, the user who submitted,
+creation time, finished tasks over total, and the failed count (cancelled
+tasks count as failed). On a machine-wide queue the user column is how you
+tell whose work is whose.
 This is how to recover an id after `task create --async`. A submission
 disappears from the list once `task clear` has removed its last task.
 
@@ -582,8 +586,11 @@ prefix works.
 
 ## Daemon
 
-`backlogd` can be run as a launchd service on macOS, a systemd service on
-Linux, or directly from the command line.
+`backlogd` runs as a systemd service on Linux, machine-wide or per user, as a
+launchd agent on macOS, or directly from the command line. One daemon per
+queue; the queue should be as wide as the hardware it schedules. On a shared
+machine every task runs as the daemon's account and every submitter can see
+and manage every task; see the trust model in [INSTALL.md](INSTALL.md).
 
 Tasks are recorded in a local sqlite file and move through a state machine:
 

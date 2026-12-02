@@ -86,6 +86,9 @@ def test_same_glob_twice_is_two_submissions(t):
     assert run("task", "status", "t")[1].count("\n") == 2
     assert run("submission", "list")[1].count("\n") == 2
     assert run("submission", "list", "t")[1].count("\n") == 2
+    import pwd, os
+
+    assert all(l.split()[2] == pwd.getpwuid(os.getuid()).pw_name for l in run("submission", "list")[1].splitlines())
     assert run("submission", "list", "nope")[0] == 1
 
 

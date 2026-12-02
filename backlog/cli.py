@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import glob
 import os
+import pwd
 import sqlite3
 import sys
 from typing import IO
@@ -189,7 +190,7 @@ def task_create(conn, args, out: IO[str], err: IO[str], stdin: IO[str] | None) -
             i += n
         print("\n(batches shown as if the queue held only these tasks; the daemon batches by queue state)", file=out)
         return EXIT_OK
-    sid = db.create_submission(conn, t, cwd, tasks)
+    sid = db.create_submission(conn, t, cwd, tasks, user=whoami())
     if args["--async"]:
         print(sid, file=out)
         return EXIT_OK
@@ -320,7 +321,10 @@ def submission_list(conn, args, out: IO[str]) -> int:
     if args["<type>"]:
         db.require_type(conn, args["<type>"])
     rows = [
-        [format.short(r["id"]), r["type"], format.local_time(r["created_at"]), f"{r['done']}/{r['total']}", f"{r['failed']} failed"]
+        [
+            format.short(r["id"]), r["type"], r["user"] or "-", format.local_time(r["created_at"]),
+            f"{r['done']}/{r['total']}", f"{r['failed']} failed",
+        ]
         for r in db.list_submissions(conn, args["<type>"])
     ]
     if rows:
@@ -329,6 +333,14 @@ def submission_list(conn, args, out: IO[str]) -> int:
 
 
 # ---------------------------------------------------------------- entry
+
+
+def whoami() -> str:
+    """Who is submitting, for `submission list` on a shared queue."""
+    try:
+        return pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        return str(os.getuid())
 
 
 def split_script(argv: list[str]) -> tuple[list[str], list[str]]:
@@ -354,8 +366,14 @@ def main(argv: list[str] | None = None, out: IO[str] | None = None, err: IO[str]
         return EXIT_OK  # --help / --version printed by docopt
     dbpath = paths.db_path(args["--db"])
     try:
-        paths.ensure_dirs(dbpath)
-        conn = db.open_db(dbpath)
+        try:
+            paths.ensure_dirs(dbpath)
+            conn = db.open_db(dbpath)
+        except PermissionError as exc:
+            raise Refused(
+                f"cannot open {dbpath}: {exc.strerror}. On a shared install you must be in the group that owns"
+                f" {os.path.dirname(dbpath)}; otherwise set BACKLOG_HOME for a private queue."
+            ) from None
         try:
             return dispatch(conn, args, tail, out, err, stdin, dbpath)
         finally:
