@@ -57,7 +57,9 @@ def test_units_survive_a_slow_reserved_restart(path):
 def test_system_unit_shares_the_queue_with_submitters():
     unit = open(SYSTEM_UNIT).read()
     assert "User=backlog" in unit and "Group=gpu-users" in unit
-    assert "UMask=0007" in unit
-    assert "StateDirectory=backlog" in unit and "StateDirectoryMode=2770" in unit
+    assert "UMask=0077" in unit
+    assert "StateDirectory=backlog" in unit and "StateDirectoryMode=0700" in unit
+    assert "RuntimeDirectory=backlog" in unit and "RuntimeDirectoryMode=0750" in unit
     assert "Environment=BACKLOG_HOME=/var/lib/backlog" in unit
+    assert "Environment=BACKLOG_SOCKET=/run/backlog/backlogd.sock" in unit
     assert "Environment=RESERVED_SOCKET=/var/run/reserved.sock" in unit

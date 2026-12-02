@@ -1,18 +1,19 @@
-"""Where backlog keeps its state (PLAN section 3)."""
+"""Where backlog keeps its state and its socket (PLAN section 3)."""
 
 from __future__ import annotations
 
 import os
-import stat
 import sys
 
 # A machine-wide install (INSTALL.md, "Linux system service") lives here. Its
-# presence is what selects it; every user and service on the box then shares
-# one queue, which is the point: priority is scheduled across all of them.
+# presence is what selects it, so every user and service on the box shares one
+# queue and priority is scheduled across all of them.
 SYSTEM_DIR = "/var/lib/backlog" if sys.platform != "darwin" else "/usr/local/var/backlog"
+SYSTEM_SOCKET = "/run/backlog/backlogd.sock" if sys.platform != "darwin" else "/usr/local/var/run/backlogd.sock"
 
 
 def data_dir() -> str:
+    """The daemon's private directory: database, lock, logs."""
     home = os.environ.get("BACKLOG_HOME")
     if home:
         return home
@@ -38,30 +39,34 @@ def log_path(db: str, head_id: str, pid: int | str) -> str:
     return os.path.join(logs_dir(db), f"{head_id}.{pid}.log")
 
 
-def shared(directory: str) -> bool:
-    """A group-writable data directory is one several accounts submit to."""
-    try:
-        return bool(os.stat(directory).st_mode & stat.S_IWGRP)
-    except FileNotFoundError:
-        return False
+def socket_path(override: str | None = None) -> str:
+    """Where the CLI finds backlogd and where backlogd listens.
+
+    Explicit, else BACKLOG_SOCKET, else the machine-wide socket if a
+    machine-wide install exists, else the per-user runtime directory, else the
+    per-user /tmp name macOS and headless sessions fall back to. Same order as
+    the data dir, so a CLI and a daemon with the same environment agree.
+    """
+    if override:
+        return override
+    env = os.environ.get("BACKLOG_SOCKET")
+    if env:
+        return env
+    if os.path.isdir(os.path.dirname(SYSTEM_SOCKET)):
+        return SYSTEM_SOCKET
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        return os.path.join(runtime, "backlogd.sock")
+    return f"/tmp/backlogd-{os.getuid()}.sock"
 
 
 def ensure_dirs(db: str) -> None:
-    """Create the data dir, logs dir and an empty database file.
-
-    A private install gets 0700 directories and a 0600 database. In a shared
-    directory (group-writable, set up by the installer) new things are
-    group-writable too, so whichever account touches them first does not lock
-    the others out. sqlite gives its -wal and -shm files the database's mode.
-    """
-    root = os.path.dirname(db)
-    group = shared(root)
-    dmode, fmode = (0o2770, 0o660) if group else (0o700, 0o600)
-    for d in (root, logs_dir(db)):
+    """The data dir and logs dir, private to the daemon. Existing modes are kept."""
+    for d in (os.path.dirname(db), logs_dir(db)):
         if not os.path.isdir(d):
-            os.makedirs(d, mode=dmode, exist_ok=True)
-            os.chmod(d, dmode)
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            os.chmod(d, 0o700)
     if not os.path.exists(db):
-        fd = os.open(db, os.O_CREAT | os.O_RDWR, fmode)
-        os.fchmod(fd, fmode)
+        fd = os.open(db, os.O_CREAT | os.O_RDWR, 0o600)
+        os.fchmod(fd, 0o600)
         os.close(fd)

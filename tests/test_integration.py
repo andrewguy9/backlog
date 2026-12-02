@@ -36,7 +36,7 @@ class Stack:
     def __init__(self, root, ram_mb=256):
         self.root = root
         (root / "cpu.json").write_text(json.dumps({"devices": [{"name": "cpu", "type": "cpu", "ram_mb": ram_mb, "compute_units": 4}]}))
-        self.env = dict(os.environ, BACKLOG_HOME=str(root / "home"), RESERVED_SOCKET="./r.sock")
+        self.env = dict(os.environ, BACKLOG_HOME=str(root / "home"), BACKLOG_SOCKET="./b.sock", RESERVED_SOCKET="./r.sock")
         self.rsv = None
         self.bld = None
         self.start_reserved()
@@ -54,7 +54,7 @@ class Stack:
         self.err = open(self.root / "backlogd.err", "a+")
         self.bld = subprocess.Popen([BACKLOGD, "--poll", "0.1", "--kill-grace", "0.5", "-t", *extra], cwd=self.root, env=self.env,
                                     stderr=self.err)
-        time.sleep(0.3)
+        assert wait_for(lambda: (self.root / "b.sock").exists() or self.bld.poll() is not None)
         assert self.bld.poll() is None, self.stderr()
 
     def stderr(self):
@@ -90,6 +90,11 @@ class Stack:
         finally:
             c.close()
         return rows
+
+    def db_rows(self, type_name):
+        """(args, state) straight from sqlite, for assertions after the daemon has exited."""
+        return [(json.loads(a)[0], s) for a, s in self.db(
+            "SELECT args, state FROM tasks WHERE type = :type ORDER BY rowid", {"type": type_name})]
 
     def signal_of(self, args):
         (sig,) = self.db("SELECT signal FROM tasks WHERE args = :args", {"args": json.dumps([args], separators=(",", ":"))})[0]
@@ -152,16 +157,18 @@ def test_capacity_wait_then_admit(stack):
 
 
 def test_priority_and_cwd_batching(stack):
-    stack.bld.send_signal(signal.SIGTERM)  # queue everything first, then let the daemon see it all
-    assert stack.bld.wait(5) == 0
+    # Fill the device first so the three submissions are all queued before any of them can launch.
+    stack.ok("type", "create", "block", "--priority", "1", "type=cpu,ram=256", "--", "sleep", "1.5")
+    stack.ok("task", "create", "--async", "block", "x")
+    assert wait_for(lambda: stack.rows("block") == [("x", "in_progress")])
     (stack.root / "a").mkdir()
     (stack.root / "b").mkdir()
     stack.ok("type", "create", "t", "-n", "10", "type=cpu,ram=16", "--", "echo", "{}")
+    sub_env = dict(stack.env, BACKLOG_SOCKET="../b.sock")  # relative socket, one level down
     for cwd, args in (("a", ["a", "b"]), ("b", ["c"]), ("a", ["d"])):
-        r = subprocess.run([BACKLOG, "task", "create", "--async", "t", *args], cwd=stack.root / cwd, env=stack.env,
+        r = subprocess.run([BACKLOG, "task", "create", "--async", "t", *args], cwd=stack.root / cwd, env=sub_env,
                            capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
-    stack.start_backlogd()
     assert wait_for(lambda: all(s == "success" for _, s in stack.rows("t")))
     lines = [l for l in stack.stderr().splitlines() if l.startswith("echo ")]
     assert lines == ["echo a b d", "echo c"]
@@ -181,25 +188,31 @@ def test_spawn_failures(stack):
 
 
 def test_missing_cwd_fails_126(stack):
+    stack.ok("type", "create", "block", "--priority", "1", "type=cpu,ram=256", "--", "sleep", "30")
+    stack.ok("task", "create", "--async", "block", "x")  # the daemon now reacts to a submission at once; hold t back
     gone = stack.root / "gone"
     gone.mkdir()
     stack.ok("type", "create", "t", "type=cpu,ram=16", "--", "true")
-    r = subprocess.run([BACKLOG, "task", "create", "--async", "t", "x"], cwd=gone, env=stack.env, capture_output=True, text=True)
+    r = subprocess.run([BACKLOG, "task", "create", "--async", "t", "x"], cwd=gone, env=dict(stack.env, BACKLOG_SOCKET="../b.sock"),
+                       capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     gone.rmdir()
+    stack.ok("task", "cancel", "block")
     assert wait_for(lambda: "exit=126" in stack.status("t"))
 
 
 def test_type_deleted_under_pending_task_fails_126(stack):
-    stack.bld.send_signal(signal.SIGTERM)
-    assert stack.bld.wait(5) == 0
+    stack.ok("type", "create", "block", "--priority", "1", "type=cpu,ram=256", "--", "sleep", "30")
+    stack.ok("task", "create", "--async", "block", "x")  # keeps t's task pending
     stack.ok("type", "create", "t", "type=cpu,ram=16", "--", "true")
     stack.ok("task", "create", "--async", "t", "x")
-    stack.db("DELETE FROM types")
+    stack.bld.send_signal(signal.SIGTERM)
+    assert stack.bld.wait(5) == 0
+    stack.db("DELETE FROM types WHERE name = 't'")
     stack.start_backlogd()
-    sid = stack.cli("submission", "list").stdout.split()[0]
-    assert wait_for(lambda: "exit=126" in stack.status("-s", sid))
+    assert wait_for(lambda: stack.db_rows("t") == [("x", "failure")])
     assert "no longer exists" in stack.stderr()
+    stack.ok("task", "cancel", "block")
 
 
 # ---------------------------------------------------------------- cancelling
@@ -249,9 +262,10 @@ def test_sigterm_kills_children_and_leaves_nothing_in_progress(stack):
     assert wait_for(lambda: stack.rows("t") == [("a", "in_progress")])
     stack.bld.send_signal(signal.SIGTERM)
     assert stack.bld.wait(timeout=10) == 0
-    assert stack.rows("t") == [("a", "failure")]
-    assert "signal=TERM" in stack.status("t") or "signal=15" in stack.status("t")
+    assert stack.db_rows("t") == [("a", "failure")] and stack.signal_of("a") == signal.SIGTERM
     assert "terminating 1 running" in stack.stderr()
+    r = stack.cli("task", "status", "t")
+    assert r.returncode == 3 and "backlogd is not running" in r.stderr
     ledger = subprocess.run([STATUS], cwd=stack.root, env=stack.env, capture_output=True, text=True).stdout
     assert "backlog" not in ledger
 
@@ -265,7 +279,7 @@ def test_reserved_death_is_fatal_and_restart_sweeps_orphans(stack):
     assert stack.bld.wait(timeout=10) == 1
     assert "reserved restarted" in stack.stderr()
     # The daemon terminated its child on the way out, so nothing is orphaned...
-    assert stack.rows("slow") == [("x", "failure")]
+    assert stack.db_rows("slow") == [("x", "failure")]
     # ...but a crash would be. Fake one and check the startup sweep.
     stack.db("UPDATE tasks SET state='in_progress', pid=1")
     stack.start_reserved()

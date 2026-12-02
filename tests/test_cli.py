@@ -14,7 +14,7 @@ def run(*argv, stdin=None):
 
 
 @pytest.fixture
-def t(home, no_constraint_check):
+def t(served, no_constraint_check):
     rc, out, err = run("type", "create", "t", "type=cpu", "-n", "2", "--", "echo", "{}")
     assert rc == 0, err
     return "t"
@@ -25,7 +25,7 @@ def test_split_script():
     assert cli.split_script(["task", "create", "t", "--", "x"]) == (["task", "create", "t", "--", "x"], [])
 
 
-def test_type_create_errors(home, no_constraint_check):
+def test_type_create_errors(served, no_constraint_check):
     assert run("type", "create", "t", "type=cpu")[0] == 1  # no script
     assert run("type", "create", "t", "type=cpu", "-n", "3", "-N", "2", "--", "echo", "{}")[0] == 1
     assert run("type", "create", "t", "type=cpu", "-n", "2", "--", "echo", "pre-{}")[0] == 1
@@ -68,7 +68,7 @@ def test_dry_run_writes_nothing(t):
     assert run("task", "status", "t")[1] == ""
 
 
-def test_remainder_and_stdin(home, no_constraint_check):
+def test_remainder_and_stdin(served, no_constraint_check):
     run("type", "create", "pairs", "type=cpu", "-N", "2", "--", "cp", "{}")
     rc, _, err = run("task", "create", "--async", "pairs", "a", "b", "c")
     assert rc == 1 and "3 inputs do not divide into tasks of 2 arguments" in err
@@ -80,15 +80,18 @@ def test_remainder_and_stdin(home, no_constraint_check):
     assert rc == 0
 
 
-def test_same_glob_twice_is_two_submissions(t):
+def test_same_glob_twice_is_two_submissions(t, served):
     run("task", "create", "--async", "t", "a")
     run("task", "create", "--async", "t", "a")
     assert run("task", "status", "t")[1].count("\n") == 2
     assert run("submission", "list")[1].count("\n") == 2
     assert run("submission", "list", "t")[1].count("\n") == 2
-    import pwd, os
+    import pwd
 
-    assert all(l.split()[2] == pwd.getpwuid(os.getuid()).pw_name for l in run("submission", "list")[1].splitlines())
+    me = pwd.getpwuid(os.getuid()).pw_name
+    assert all(l.split()[2] == me for l in run("submission", "list")[1].splitlines())
+    # the name came from the daemon's peer credentials, not from anything the CLI sent
+    assert all(s.uid == os.getuid() for s in (db.get_submission(served.conn, r["id"]) for r in served.list_submissions()))
     assert run("submission", "list", "nope")[0] == 1
 
 

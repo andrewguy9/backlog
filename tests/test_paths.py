@@ -36,21 +36,20 @@ def test_private_install_is_0700(tmp_path):
     assert mode(dbp) == 0o600
 
 
-def test_shared_install_stays_group_writable(tmp_path):
-    root = tmp_path / "shared"
-    root.mkdir(mode=0o2770)
-    os.chmod(root, 0o2770)  # mkdir honours umask; the installer uses install -m
-    dbp = str(root / "backlog.db")
-    paths.ensure_dirs(dbp)
-    assert mode(root / "logs") == 0o2770
-    assert mode(dbp) == 0o660
-    conn = db.open_db(dbp)
-    conn.execute("INSERT INTO meta VALUES ('x', 'y')")
-    conn.close()
-    # sqlite copies the database's mode onto its -wal file, so group members can write too
-    for sidecar in ("backlog.db-wal", "backlog.db-shm"):
-        if os.path.exists(root / sidecar):
-            assert mode(root / sidecar) & stat.S_IWGRP
+def test_socket_discovery_order(tmp_path, monkeypatch):
+    monkeypatch.delenv("BACKLOG_SOCKET", raising=False)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setattr(paths, "SYSTEM_SOCKET", str(tmp_path / "sys" / "backlogd.sock"))
+    assert paths.socket_path() == str(tmp_path / "run" / "backlogd.sock")
+    (tmp_path / "sys").mkdir()
+    assert paths.socket_path() == str(tmp_path / "sys" / "backlogd.sock")
+    monkeypatch.setenv("BACKLOG_SOCKET", "./b.sock")
+    assert paths.socket_path() == "./b.sock"
+    assert paths.socket_path("/x.sock") == "/x.sock"
+    monkeypatch.delenv("BACKLOG_SOCKET")
+    monkeypatch.delenv("XDG_RUNTIME_DIR")
+    (tmp_path / "sys").rmdir()
+    assert paths.socket_path() == f"/tmp/backlogd-{os.getuid()}.sock"
 
 
 def test_ensure_dirs_leaves_existing_modes_alone(tmp_path):
@@ -64,8 +63,8 @@ def test_ensure_dirs_leaves_existing_modes_alone(tmp_path):
 def test_schema_v1_migrates_to_current(tmp_path):
     dbp = str(tmp_path / "old.db")
     c = sqlite3.connect(dbp)
-    v1 = db.SCHEMA.replace("    user         TEXT NOT NULL DEFAULT '',\n", "")
-    assert "user" not in v1
+    v1 = db.SCHEMA.replace("    user         TEXT NOT NULL DEFAULT '',\n", "").replace("    uid          INTEGER NOT NULL DEFAULT -1,\n", "")
+    assert "user" not in v1 and "uid" not in v1
     c.executescript(v1)
     c.execute("INSERT INTO meta VALUES ('schema_version', '1')")
     c.execute("INSERT INTO types VALUES ('t', 'type=cpu', '[\"true\"]', 1, 0, 1, 0, NULL, 'now')")
@@ -74,5 +73,5 @@ def test_schema_v1_migrates_to_current(tmp_path):
     c.close()
     conn = db.open_db(dbp)
     assert conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == str(db.SCHEMA_VERSION)
-    assert db.get_submission(conn, "s").user == ""
+    assert (db.get_submission(conn, "s").uid, db.get_submission(conn, "s").user) == (-1, "")
     conn.close()

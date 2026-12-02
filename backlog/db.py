@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS submissions (
     id           TEXT PRIMARY KEY,
     type         TEXT NOT NULL REFERENCES types(name),
     cwd          TEXT NOT NULL,
+    uid          INTEGER NOT NULL DEFAULT -1,
     user         TEXT NOT NULL DEFAULT '',
     created_at   TEXT NOT NULL
 );
@@ -81,7 +82,7 @@ class SchemaTooNew(DbError):
 
 
 def connect(path: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(path, timeout=5.0, isolation_level=None)
+    conn = sqlite3.connect(path, timeout=5.0, isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA foreign_keys = ON")
@@ -90,7 +91,10 @@ def connect(path: str) -> sqlite3.Connection:
 
 # version -> statements that bring a database at that version to the next one.
 MIGRATIONS: dict[int, list[str]] = {
-    1: ["ALTER TABLE submissions ADD COLUMN user TEXT NOT NULL DEFAULT ''"],
+    1: [
+        "ALTER TABLE submissions ADD COLUMN uid INTEGER NOT NULL DEFAULT -1",
+        "ALTER TABLE submissions ADD COLUMN user TEXT NOT NULL DEFAULT ''",
+    ],
 }
 
 
@@ -179,13 +183,16 @@ def put_type(conn, t: Type, replace: bool) -> bool:
 # ---------------------------------------------------------------- submissions
 
 
-def create_submission(conn, t: Type, cwd: str, tasks: list[list[str]], user: str = "") -> str:
+def create_submission(conn, t: Type, cwd: str, tasks: list[list[str]], *, uid: int = -1, user: str = "") -> str:
+    """`uid` comes from the socket's peer credentials (store.LocalStore), never from the client.
+    The defaults are for daemon-internal and test use only."""
     sid = str(uuid.uuid4())
     ts = now()
     with write(conn):
         conn.execute(
-            "INSERT INTO submissions (id, type, cwd, user, created_at) VALUES (:id, :type, :cwd, :user, :created_at)",
-            {"id": sid, "type": t.name, "cwd": cwd, "user": user, "created_at": ts},
+            "INSERT INTO submissions (id, type, cwd, uid, user, created_at)"
+            " VALUES (:id, :type, :cwd, :uid, :user, :created_at)",
+            {"id": sid, "type": t.name, "cwd": cwd, "uid": uid, "user": user, "created_at": ts},
         )
         conn.executemany(
             "INSERT INTO tasks (id, submission, type, args, cwd, state, priority, submitted_at)"
@@ -203,13 +210,13 @@ def create_submission(conn, t: Type, cwd: str, tasks: list[list[str]], user: str
 
 def get_submission(conn, sid: str) -> Submission | None:
     r = conn.execute("SELECT * FROM submissions WHERE id = :id", {"id": sid}).fetchone()
-    return Submission(r["id"], r["type"], r["cwd"], r["created_at"], r["user"]) if r else None
+    return Submission(r["id"], r["type"], r["cwd"], r["created_at"], r["uid"], r["user"]) if r else None
 
 
 def list_submissions(conn, type_name: str | None = None) -> list[sqlite3.Row]:
-    """Rows: id, type, user, created_at, total, done, failed. Newest first."""
+    """Rows: id, type, uid, user, created_at, total, done, failed. Newest first."""
     sql = """
-        SELECT s.id, s.type, s.user, s.created_at,
+        SELECT s.id, s.type, s.uid, s.user, s.created_at,
                COUNT(t.rowid) AS total,
                SUM(t.state IN ('success','failure','cancelled')) AS done,
                SUM(t.state IN ('failure','cancelled')) AS failed

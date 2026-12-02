@@ -411,9 +411,11 @@ export PATH="$HOME/.local/share/backlog/venv/bin:$PATH"
 ```
 
 Run `backlogd` on the machine that runs `reserved`, pointed at the same
-socket. The CLI and the daemon find each other through the database path:
-`--db` on either command, else `BACKLOG_DB` or `BACKLOG_HOME`, else the
-machine-wide `/var/lib/backlog` if it exists, else `~/.local/share/backlog`.
+`reserved` socket. The CLI never touches the database; it talks to `backlogd`
+over a Unix socket, found via `--socket`, else `BACKLOG_SOCKET`, else the
+machine-wide `/run/backlog/backlogd.sock` if it exists, else
+`$XDG_RUNTIME_DIR/backlogd.sock`. Every `backlog` command needs the daemon
+running and exits 3 with `backlogd is not running` otherwise.
 
 ## Command reference
 
@@ -570,13 +572,14 @@ disappears from the list once `task clear` has removed its last task.
 ### `backlogd`
 
 ```
-backlogd [-t] [--db=<path>] [--poll=<seconds>] [--socket=<path>] [--kill-grace=<seconds>]
+backlogd [-t] [--db=<path>] [--listen=<path>] [--poll=<seconds>] [--socket=<path>] [--kill-grace=<seconds>]
 ```
 
 | Option                   | Meaning |
 |--------------------------|---------|
 | `-t`                     | Echo each command line to stderr as it starts, like `parallel -t`. |
-| `--db=<path>`            | Path to the sqlite database. Defaults to the backlog data directory. The CLI uses the same default. |
+| `--db=<path>`            | Path to the sqlite database. Defaults to `BACKLOG_DB`, else `BACKLOG_HOME/backlog.db`, else the data directory. Only the daemon opens it. |
+| `--listen=<path>`        | Socket the `backlog` CLI connects to. Defaults to `BACKLOG_SOCKET`, else the machine-wide or per-user runtime socket. |
 | `--poll=<seconds>`       | How often to retry a refused reservation and check for new tasks. Default 1. |
 | `--socket=<path>`        | The `reserved` socket, if it is not at the default location. |
 | `--kill-grace=<seconds>` | How long a task gets after SIGTERM before SIGKILL, on cancel or shutdown. Default 10. |
@@ -588,9 +591,12 @@ prefix works.
 
 `backlogd` runs as a systemd service on Linux, machine-wide or per user, as a
 launchd agent on macOS, or directly from the command line. One daemon per
-queue; the queue should be as wide as the hardware it schedules. On a shared
-machine every task runs as the daemon's account and every submitter can see
-and manage every task; see the trust model in [INSTALL.md](INSTALL.md).
+queue; the queue should be as wide as the hardware it schedules. The CLI
+reaches the daemon only through its socket, and the daemon records who
+submitted from the kernel's peer credentials, never from anything the CLI
+sends. On a shared machine every task runs as the daemon's account and every
+submitter can see and manage every task; see the trust model in
+[INSTALL.md](INSTALL.md).
 
 Tasks are recorded in a local sqlite file and move through a state machine:
 

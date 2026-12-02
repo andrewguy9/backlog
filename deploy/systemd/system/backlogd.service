@@ -11,15 +11,19 @@ StartLimitIntervalSec=0
 Type=simple
 ExecStart=/opt/backlog/venv/bin/python -m backlog.daemon
 # Every task runs as this account. Its primary group is the one that may
-# submit (reserved's gpu-users), so the database and logs it creates are
-# readable and writable by submitters; UMask keeps them out of everyone else.
+# submit (reserved's gpu-users): the socket below is created with that group.
 User=backlog
 Group=gpu-users
-UMask=0007
-# /var/lib/backlog, created backlog:gpu-users 2770 by systemd.
+# Nothing but the daemon touches the database or the logs.
+UMask=0077
 StateDirectory=backlog
-StateDirectoryMode=2770
+StateDirectoryMode=0700
 Environment=BACKLOG_HOME=/var/lib/backlog
+# The CLI reaches the daemon only through this socket, mode 0660 backlog:gpu-users.
+# The daemon learns who is calling from the kernel (SO_PEERCRED).
+RuntimeDirectory=backlog
+RuntimeDirectoryMode=0750
+Environment=BACKLOG_SOCKET=/run/backlog/backlogd.sock
 Environment=RESERVED_SOCKET=/var/run/reserved.sock
 # Tasks inherit this environment. Add anything your scripts need, e.g.:
 #Environment=PATH=/usr/local/bin:/usr/bin:/bin

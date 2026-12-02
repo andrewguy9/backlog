@@ -22,7 +22,7 @@ from typing import IO
 
 from docopt import DocoptExit, docopt
 
-from backlog import __version__, db, paths, runner
+from backlog import __version__, db, paths, runner, server, store
 from backlog.machine import (
     Machine, View, Event, Command, Tick, ChildExited, Launched, Refused, SpawnFailed, ReservedGone,
     SentinelExpired, Claimed, ClaimFailed, PendingFailed, StopRequested, ReserveAndSpawn, Signal, Claim,
@@ -32,13 +32,15 @@ from backlog.machine import (
 USAGE = """backlogd
 
 Usage:
-    backlogd [-t] [--db=<path>] [--poll=<seconds>] [--socket=<path>] [--kill-grace=<seconds>]
+    backlogd [-t] [--db=<path>] [--listen=<path>] [--poll=<seconds>] [--socket=<path>] [--kill-grace=<seconds>]
     backlogd (-h | --help)
     backlogd --version
 
 Options:
     -t                  Echo each command line to stderr as it starts.
     --db=<path>         SQLite database. Defaults to BACKLOG_DB or the data dir.
+    --listen=<path>     Socket the `backlog` CLI connects to. Defaults to
+                        BACKLOG_SOCKET or the runtime dir (see INSTALL.md).
     --poll=<seconds>    Seconds between scheduler passes [default: 1].
     --socket=<path>     reserved socket; passed through to the SDK.
     --kill-grace=<seconds>
@@ -56,11 +58,14 @@ class _Exit(Exception):
 
 class Shell:
     def __init__(
-        self, conn, dbpath: str, *, socket_path: str | None = None, trace: bool = False, poll: float = 1.0,
-        kill_grace: float = KILL_GRACE, err: IO[str] | None = None, clock: Callable[[], float] = time.monotonic,
+        self, conn, dbpath: str, *, listen: str | None = None, socket_path: str | None = None, trace: bool = False,
+        poll: float = 1.0, kill_grace: float = KILL_GRACE, err: IO[str] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.conn = conn
         self.dbpath = dbpath
+        self.listen = listen
+        self.listener: server.Listener | None = None
         self.socket_path = socket_path
         self.trace = trace
         self.poll = poll
@@ -183,6 +188,8 @@ class Shell:
     def run(self) -> int:
         with runner.sentinel(self.socket_path) as sentinel:
             wake = self._install_signals()
+            if self.listen:
+                self.listener = server.Listener(server.Server(store.LocalStore(self.conn, self.dbpath)), self.listen)
             try:
                 while True:
                     for ev in self.events(sentinel):
@@ -192,20 +199,28 @@ class Shell:
                 return exc.code
             finally:
                 self._remove_signals()
+                if self.listener:
+                    self.listener.close()
                 for sp in self.children.values():
                     sp.log.close()
 
     def _wait(self, wake: int) -> None:
+        """Sleep until the timer, a signal, or a CLI request. Requests are
+        served here, as the CLI used to serve itself against the database;
+        the Tick that follows every wakeup lets the machine see what changed."""
         if self.stop_flag and not self.stop_sent:
             return
         timeout = self.poll if not self.state.stopping else min(self.poll, 0.1)
-        readable, _, _ = select.select([wake], [], [], timeout)
-        if readable:
+        fds = [wake, *(self.listener.fds() if self.listener else [])]
+        readable, _, _ = select.select(fds, [], [], timeout)
+        if wake in readable:
             try:
                 while os.read(wake, 4096):
                     pass
             except BlockingIOError:
                 pass
+        if self.listener:
+            self.listener.service([fd for fd in readable if fd != wake])
 
     def _install_signals(self) -> int:
         r, w = os.pipe()
@@ -270,7 +285,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"backlogd: another backlogd holds {paths.lock_path(dbpath)}", file=sys.stderr)
         return 1
     conn = db.open_db(dbpath)
-    shell = Shell(conn, dbpath, socket_path=args["--socket"], trace=bool(args["-t"]), poll=poll, kill_grace=kill_grace)
+    shell = Shell(
+        conn, dbpath, listen=paths.socket_path(args["--listen"]), socket_path=args["--socket"], trace=bool(args["-t"]),
+        poll=poll, kill_grace=kill_grace,
+    )
     shell.sweep()
     try:
         return shell.run()

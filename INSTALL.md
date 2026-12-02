@@ -18,18 +18,20 @@ Match the scope of `reserved`: a machine-wide `reserved` with a machine-wide
 following [its INSTALL.md](https://github.com/andrewguy9/Reserved/blob/main/INSTALL.md);
 `reserve-status` must work before anything below will.
 
-**Trust model of the shared queue.** The CLI writes straight to a shared
-sqlite file, so every member of `gpu-users` can see, cancel, clear and
-resubmit everyone's tasks, and every task runs as the `backlog` account. This
-is the same model as the `gpu-users` group for `reserved` or the `docker`
-group: membership is the trust boundary. Task working directories and
-`--venv` directories must be readable by `backlog`, and the files a task
-writes belong to `backlog` (group `gpu-users`). `backlogd` runs without
-privileges and must stay that way: it executes whatever is in the queue, so
-any power it held, root or a setuid capability, would belong to every
-submitter. That is why there is no run-as-the-submitter mode. Per-user
-execution identity would need a separate unprivileged worker per user, not a
-privileged daemon.
+**Trust model of the shared queue.** Nothing but `backlogd` touches the
+database or the logs; they live in a directory only the `backlog` account can
+read. The CLI talks to the daemon over a Unix socket whose group is
+`gpu-users`, and the daemon learns who is calling from the kernel
+(`SO_PEERCRED`), so the uid recorded on every submission is a fact, not a
+claim. Membership of `gpu-users` is the trust boundary, as it is for
+`reserved`'s socket: today every member can see, cancel, clear and resubmit
+everyone's tasks, and every task runs as the `backlog` account. Task working
+directories and `--venv` directories must be readable by `backlog`, and the
+files a task writes belong to `backlog`. `backlogd` runs without privileges
+and must stay that way: it executes whatever is in the queue, so any power it
+held, root or a setuid capability, would belong to every submitter. How tasks
+might one day run under the submitter's own identity is an open decision; the
+recorded uid is what any such design will key on.
 
 ## Prerequisites and source
 
@@ -106,8 +108,8 @@ created with `--venv` get that venv's `bin` prepended regardless.
 ### 3. Configure submitters and verify
 
 Every submitter must be in `gpu-users` (log out and in after `usermod`) and
-have the CLI on their path. No socket or database variables are needed: the
-CLI uses `/var/lib/backlog` whenever that directory exists.
+have the CLI on their path. No variables are needed: the CLI connects to
+`/run/backlog/backlogd.sock` whenever that directory exists.
 
 ```sh
 sudo usermod -aG gpu-users "$(id -un)"
@@ -139,9 +141,10 @@ backlog task logs "$(backlog task status gpucheck | awk '{print $1}')"
 ```
 
 Add the `PATH` export to your shell startup file. A user who wants a private
-queue beside the shared one, for example to test scripts, sets
-`BACKLOG_HOME=~/.local/share/backlog` and runs their own `backlogd` with the
-same variable; the two never see each other.
+queue beside the shared one, for example to test scripts, runs their own
+`backlogd` with `BACKLOG_HOME=~/.local/share/backlog` and
+`BACKLOG_SOCKET=$XDG_RUNTIME_DIR/backlogd.sock`, and exports the same
+`BACKLOG_SOCKET` in the shell that submits to it; the two never see each other.
 
 ## Linux user service
 
@@ -176,8 +179,9 @@ Then point it at your `reserved`, by editing the copied unit:
   `reserved.socket` lines. Your account must be in `gpu-users`.
 
 If the machine also has a system `backlogd` and you want a private queue
-anyway, add `Environment=BACKLOG_HOME=%h/.local/share/backlog` and export the
-same in your shell; otherwise the CLI will use the shared one.
+anyway, add `Environment=BACKLOG_HOME=%h/.local/share/backlog` and
+`Environment=BACKLOG_SOCKET=%t/backlogd.sock` to the unit and export the same
+`BACKLOG_SOCKET` in your shell; otherwise the CLI will talk to the shared one.
 
 As above, uncomment `Environment=PATH=...` if your scripts need tools by bare
 name.
@@ -266,20 +270,27 @@ after a logout and login to confirm automatic start.
 
 ## Paths and discovery
 
-The CLI and the daemon must agree on one database. Both resolve it the same
-way, first match wins:
+The CLI never opens the database. It finds the daemon's socket, first match
+wins:
 
-1. `--db PATH` on the command line.
-2. `BACKLOG_DB`, a database path, or `BACKLOG_HOME`, a directory holding
-   `backlog.db` and `logs/`.
+1. `--socket PATH` on the command line.
+2. `BACKLOG_SOCKET`.
+3. `/run/backlog/backlogd.sock` (`/usr/local/var/run/backlogd.sock` on macOS),
+   if its directory exists: the machine-wide daemon.
+4. `$XDG_RUNTIME_DIR/backlogd.sock`, else `/tmp/backlogd-<uid>.sock`: a
+   per-user daemon.
+
+The daemon listens on the same path by the same rule (`--listen` instead of
+`--socket`, which it uses for `reserved`), and keeps its state in:
+
+1. `--db PATH`, or `BACKLOG_DB`, a database path.
+2. `BACKLOG_HOME`, a directory holding `backlog.db`, its lock and `logs/`.
 3. `/var/lib/backlog` (`/usr/local/var/backlog` on macOS), if that directory
-   exists: the machine-wide queue.
-4. `$XDG_DATA_HOME/backlog`, normally `~/.local/share/backlog`: a per-user queue.
+   exists.
+4. `$XDG_DATA_HOME/backlog`, normally `~/.local/share/backlog`.
 
-A private install is created `0700` with a `0600` database. Inside a shared,
-group-writable directory, whichever account first creates the database or the
-logs directory makes them group-writable too, so no submitter can lock the
-others out by running first.
+The data directory and database are created `0700` and `0600`; only the
+daemon reads them. The socket is `0660`, group-owned by whoever may submit.
 
 ## Restarting, upgrading, and removing
 
@@ -355,8 +366,8 @@ not delete the `backlog` account.
 
 | Symptom | Check |
 | --- | --- |
-| `task create` prints nothing and never returns | `backlogd` is not running, or runs against another database. Check the service status; compare `BACKLOG_HOME`, `BACKLOG_DB` and `--db` between the service and your shell. Ctrl-C detaches; the task stays queued. |
-| `cannot open /var/lib/backlog/backlog.db: Permission denied` | You are not in `gpu-users`, or have not logged in again since being added. `id -nG`. |
+| `backlogd is not running (no daemon at ...)` | Exactly that, or the CLI is looking at a different socket than the daemon listens on. Check the service status; compare `BACKLOG_SOCKET` and `--socket` between the service and your shell. Exit code 3. |
+| `cannot connect to backlogd at /run/backlog/backlogd.sock: permission denied` | You are not in `gpu-users`, or have not logged in again since being added. `id -nG`. |
 | `another backlogd holds .../backlog.db.lock` | A second daemon on the same database, often a foreground one left from testing. Stop it. |
 | `reserved unavailable` or `reserved restarted` in the service log, repeating | `reserved` is down or its socket is elsewhere. Run `reserve-status` as the daemon's account with the unit's `RESERVED_SOCKET`. The unit retries every 5 s until it is back. |
 | Every task fails with exit 126 at once | The type's working directory does not exist or is not readable by the daemon's account, or its requirements no longer parse against the current `reserved`. `backlog task logs <id>` names which. |

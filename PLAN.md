@@ -68,7 +68,7 @@ backlog/
   PLAN.md
   backlog/
     __init__.py       version string
-    paths.py          data dir, db path, lock path, log dir, log path
+    paths.py          data dir, db path, lock path, log dir, log path, socket path
     db.py             schema, connection factory, every SQL statement
     model.py          State enum, Type and Task dataclasses, transitions
     constraints.py    adapter over reserved's parse_device_spec
@@ -76,7 +76,11 @@ backlog/
     inputs.py         task create input: argv, stdin, -a, --null, --colsep, chunking
     watch.py          submission or type watcher: progress lines, summary, exit code
     env.py            venv environment, PR_SET_PDEATHSIG preexec
-    cli.py            `backlog` entry point (docopt)
+    cli.py            `backlog` entry point (docopt); a socket client, never opens the database
+    protocol.py       wire format: newline JSON, tagged model objects, peer_uid()
+    store.py          the Store interface the CLI programs against; LocalStore over db + logs
+    server.py         daemon side of the socket: dispatch, Listener for the shell's select loop
+    client.py         CLI side: Store over the socket
     machine.py        the daemon's functional core: update(state, view, event) -> (state, commands)
     daemon.py         `backlogd` entry point (docopt) and the imperative shell around machine.update
     runner.py         launch one batch: reservation, popen, log header
@@ -116,9 +120,13 @@ one environment variable.
 | Item     | Default                                   | Override |
 |----------|-------------------------------------------|----------|
 | data dir | `/var/lib/backlog` if it exists (machine-wide queue), else `$XDG_DATA_HOME/backlog` or `~/.local/share/backlog` | `BACKLOG_HOME` |
-| database | `<data dir>/backlog.db`                   | `--db` on both commands, or `BACKLOG_DB` |
+| database | `<data dir>/backlog.db`                   | `--db` on `backlogd`, or `BACKLOG_DB` |
 | lock     | `<database>.lock`                         | derived from the database path |
 | logs     | `<directory of database>/logs/<task id>.<pid>.log` | derived from the database path |
+| socket   | `/run/backlog/backlogd.sock` if its directory exists, else `$XDG_RUNTIME_DIR/backlogd.sock`, else `/tmp/backlogd-<uid>.sock` | `--listen` on `backlogd`, `--socket` on `backlog`, or `BACKLOG_SOCKET` |
+
+The database, lock and logs are the daemon's alone (8.0). The CLI knows only
+the socket.
 
 **Decision:** same per-user default on macOS and Linux. `~/Library/Application Support`
 would be the macOS convention, but one path is easier to document and the
@@ -134,14 +142,11 @@ install would silently keep submitting to a private queue no daemon drains.
 one. This is the opposite of reserved's socket order (runtime dir, then
 system) and deliberately so.
 
-**Permissions** (`paths.ensure_dirs`): a private install is created `0700`
-with a `0600` database. If the data directory already exists and is
-group-writable, it is a shared install set up by the installer
-(`backlog:gpu-users 2770`), and the CLI or daemon that first creates the
-database or `logs/` makes them group-writable too (`0660`, `2770`), so the
-first account to run does not lock the others out. sqlite gives `-wal` and
-`-shm` files the database's mode. Existing modes are never changed. The
-daemon runs with `UMask=0007` under the system unit so logs are `0660`.
+**Permissions** (`paths.ensure_dirs`): the data directory is created `0700`
+and the database `0600`, on every install, because only the daemon opens
+them. Existing modes are never changed. The socket is created `0660` with the
+daemon's primary group, which on the system install is `gpu-users`. The
+system unit runs with `UMask=0077`.
 
 **Scope** (user's rule): install `backlogd` so that it is accessible to all
 the services or users who need to coordinate to share the hardware. Priority
@@ -177,7 +182,8 @@ CREATE TABLE IF NOT EXISTS submissions (
     id           TEXT PRIMARY KEY,   -- uuid4; the handle task create prints with --async
     type         TEXT NOT NULL REFERENCES types(name),
     cwd          TEXT NOT NULL,
-    user         TEXT NOT NULL DEFAULT '',  -- who ran task create; informational, shown by submission list
+    uid          INTEGER NOT NULL DEFAULT -1,  -- the submitter, from the socket's peer credentials (8.0)
+    user         TEXT NOT NULL DEFAULT '',     -- that uid's name at submission time, resolved by the daemon
     created_at   TEXT NOT NULL
 );
 
@@ -490,12 +496,13 @@ line explaining why, so it does not block the queue forever.
 backlogd
 
 Usage:
-    backlogd [-t] [--db=<path>] [--poll=<seconds>] [--socket=<path>] [--kill-grace=<seconds>]
+    backlogd [-t] [--db=<path>] [--listen=<path>] [--poll=<seconds>] [--socket=<path>] [--kill-grace=<seconds>]
     backlogd (-h | --help)
 
 Options:
     -t                  Echo each command line to stderr as it starts.
     --db=<path>         SQLite database [default: from BACKLOG_DB or the data dir].
+    --listen=<path>     Socket the `backlog` CLI connects to [default: BACKLOG_SOCKET or the runtime dir].
     --poll=<seconds>    Seconds between scheduler passes [default: 1].
     --socket=<path>     reserved socket; passed through to the SDK.
     --kill-grace=<seconds>
@@ -793,6 +800,57 @@ database on every view.
 
 ## 8. The CLI (`cli.py`)
 
+### 8.0 The CLI is a client
+
+The CLI never opens the database. It connects to `backlogd`'s Unix socket and
+every command is a request; the daemon does the sqlite work and the log file
+reads on its behalf. Three reasons, in order of weight:
+
+1. **Identity is a kernel fact.** The daemon reads the caller's uid with
+   `SO_PEERCRED` (Linux) or `LOCAL_PEERCRED` (macOS) from the accepted
+   socket and records it on the submission, with the name resolved from the
+   passwd database by the daemon. The CLI cannot send a uid; the method does
+   not take one. Self-reported identity is wrong for accounting and for any
+   future per-user execution scheme, and this removes it entirely.
+2. **One writer.** Nothing but the daemon touches the database or the logs,
+   so they are `0700`/`0600` under the daemon's account and there is no
+   shared-sqlite permission story (WAL readers need write access to `-shm`,
+   group-writable files, umask coordination) to get right.
+3. **A missing daemon is an error, not a hang.** `backlog` exits 3 with
+   `backlogd is not running (no daemon at <path>)` instead of a watcher that
+   waits forever for nobody.
+
+**Interface** (`store.Store`): the CLI and the watcher are written against a
+small set of methods (`get_type`, `put_type`, `create_submission`, `tasks`,
+`cancel`, `clear`, `resubmit`, `read_logs`, ...). `store.LocalStore`
+implements them on the daemon side over `db` and the logs directory;
+`client.Client` implements them over the socket by forwarding the method name
+and arguments. `create_submission` on `LocalStore` takes the uid from the
+connection, so a client calling it with `uid=` gets a `TypeError` back.
+
+**Wire format** (`protocol.py`): newline-delimited JSON over a stream socket.
+Request `{"id", "v", "method", "args", "kwargs"}`, response `{"id", "result"}`
+or `{"id", "error": {"type", "message"}}`. `Task`, `Type`, `Submission`,
+`ByType`, `BySubmission` travel as `{"__dc__": name, ...fields}`; `State` as
+`{"__enum__": "State", "value"}`, tagged in a pre-pass because `json.dumps`
+would print a `StrEnum` as a bare string. `DbError`, `SchemaTooNew` and
+`IllegalTransition` are re-raised by the client as themselves; anything else
+as `client.ServerError`. Only `Store` method names are dispatched; the
+daemon-internal `db` functions (`claim`, `finish`, `sweep_orphans`) are not
+reachable.
+
+**Where it runs** (`server.Listener`): the shell's `select` (7.3) includes
+the listening socket and every client connection. Requests are served inside
+`_wait`, synchronously, as the CLI used to serve itself against the database;
+the `Tick` that follows every wakeup lets the machine see what changed, which
+also means a submission launches at once instead of on the next poll. A
+client that connects and sends nothing costs one fd and no time.
+
+**Access control** is not in this layer yet. Every member of the socket's
+group may call every method on every task. Per-caller rules (your own tasks
+only, an admin group) are a small addition on `LocalStore` once the uid is
+there, which it now is.
+
 ### 8.1 docopt document
 
 docopt-ng handles the subcommand tree in one document. Two things were
@@ -842,7 +900,7 @@ Usage:
 Append -- <script...> to `type create`.
 
 Options:
-    --db=<path>         SQLite database [default: from BACKLOG_DB or the data dir].
+    --socket=<path>     backlogd's socket [default: BACKLOG_SOCKET, then the machine-wide or per-user runtime socket].
     --replace           Replace an existing type instead of failing.
     --priority=<p>      Integer priority, higher first [default: 0].
     -N <k>              Arguments per task. Defaults to the highest {N} in the script, or 1.
@@ -1027,7 +1085,7 @@ prefix length is 4 to avoid accidental matches on a single character.
 | 0    | done |
 | 1    | request refused: unknown type or id, running task, chunking remainder |
 | 2    | usage error (docopt) |
-| 3    | database locked for longer than the busy timeout |
+| 3    | `backlogd` is not running, or its socket is not reachable |
 | 0..253, 254 | `task create` (without `--async`) and `task watch`: number of failed tasks, 254 meaning more than 253. parallel's convention. |
 | 130  | `task create` or `task watch` detached by `Ctrl-C` |
 
@@ -1054,22 +1112,21 @@ upgrade and remove steps per platform. The scope rule is in section 3: on
 shared hardware, one machine-wide `backlogd` and one queue.
 
 **systemd system unit** (`deploy/systemd/system/backlogd.service`, installed
-to `/etc/systemd/system/`): `User=backlog`, `Group=gpu-users`, `UMask=0007`,
-`StateDirectory=backlog` with `StateDirectoryMode=2770`, and explicit
-`Environment=BACKLOG_HOME=/var/lib/backlog` and
-`Environment=RESERVED_SOCKET=/var/run/reserved.sock`. Every task runs as
-`backlog`; members of `gpu-users` may submit. The trust model is the group,
-exactly as for reserved's socket and the docker group: the CLI writes the
-shared sqlite file directly, so nothing in the database is authenticated, and
-a run-as-submitter mode is deliberately not offered. **The daemon must
-never be privileged**: it execs arbitrary command lines from that database,
-so root or `CAP_SETUID` in `backlogd` would hand root to every submitter.
-If per-user execution identity is ever wanted, the only acceptable shape is
-privilege separation: an unprivileged scheduler that execs nothing, plus a
-worker agent per user running as that user, receiving claimed batches and the
-lease fd over a Unix socket (`SCM_RIGHTS`) with callers authenticated by
-`SO_PEERCRED`. `submissions.user`
-records who submitted, for display only.
+to `/etc/systemd/system/`): `User=backlog`, `Group=gpu-users`, `UMask=0077`,
+`StateDirectory=backlog` with `StateDirectoryMode=0700`,
+`RuntimeDirectory=backlog` with `RuntimeDirectoryMode=0750`, and explicit
+`Environment=BACKLOG_HOME=/var/lib/backlog`,
+`Environment=BACKLOG_SOCKET=/run/backlog/backlogd.sock` and
+`Environment=RESERVED_SOCKET=/var/run/reserved.sock`. The database and logs
+are the daemon's alone; the socket is `0660 backlog:gpu-users`, so members of
+`gpu-users` may submit, and the daemon records each submitter's uid from the
+kernel (8.0). Every task runs as `backlog`. **The daemon must never be
+privileged**: it execs arbitrary command lines from that database, so root or
+`CAP_SETUID` in `backlogd` would hand root to every submitter. Whether and
+how tasks might run under the submitter's identity is an open decision (the
+candidates discussed: keep running as `backlog`; an unprivileged scheduler
+plus a per-user worker agent; a privileged launcher, which is ruled out). The
+recorded uid is what any of them keys on.
 
 **systemd user unit** (`deploy/systemd/user/backlogd.service`, installed to
 `~/.config/systemd/user/`):
@@ -1117,8 +1174,11 @@ daemon, so the daemon's own shutdown is what cleans up children on macOS.
 `tests/test_deploy.py` checks the renderer's output (paths, escaping, the
 `KeepAlive` shape, `plutil -lint` where available) and that both units carry
 the lines above that are easy to lose in an edit. `tests/test_paths.py`
-covers discovery order, the private and shared permission modes, and the
-schema migration from version 1.
+covers data-dir and socket discovery order, the private permission modes,
+and the schema migration from version 1. `tests/test_protocol.py` covers the
+wire format round trip, `peer_uid` on a socketpair, the server's dispatch
+(uid injection, a client that tries to pass `uid=`, unknown methods, bad
+lines) and the client against a real `Listener`.
 
 ## 11. Tests
 
@@ -1155,7 +1215,10 @@ counter width; `nothing pending` exits 0; the detach message names the type.
 and illegal), identical submissions produce distinct rows, prefix resolution,
 the claim query's rowcount check, `type create --replace` cascading priority.
 
-**`test_cli.py`**: drive `cli.main(argv)` with captured stdout; the
+**`test_cli.py`**: drive `cli.main(argv)` with captured stdout against a real
+`server.Listener` on a socket in `tmp_path` (the `served` fixture), so every
+CLI test crosses the wire and the submitter uid asserted on is the one the
+kernel reported; the
 pre-split rule for `type create`; the `--` form of `task create`;
 `--async` prints exactly one UUID; `--dry-run` writes nothing; chunking
 remainder submits nothing; submitting the same glob twice yields twice the
