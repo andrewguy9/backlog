@@ -156,7 +156,7 @@ PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
-);                                 -- holds schema_version = 1
+);                                 -- holds schema_version = 3
 
 CREATE TABLE IF NOT EXISTS types (
     name         TEXT PRIMARY KEY,
@@ -167,6 +167,7 @@ CREATE TABLE IF NOT EXISTS types (
     max_args     INTEGER,           -- -n: arguments per command line; NULL with -m
     fill         INTEGER NOT NULL DEFAULT 0,  -- 1: -m, as many as fit ARG_MAX
     venv         TEXT,              -- absolute path or NULL
+    uid          INTEGER NOT NULL DEFAULT -1,  -- the owner, from the socket's peer credentials (8.0)
     created_at   TEXT    NOT NULL   -- ISO 8601 UTC
 );
 
@@ -194,6 +195,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     log              TEXT,                         -- path of the most recent run's log
     cancel_requested INTEGER NOT NULL DEFAULT 0,
     solo             INTEGER NOT NULL DEFAULT 0,  -- 1: never batch this task
+    uid              INTEGER NOT NULL DEFAULT -1, -- the owner, copied from the submission
     submitted_at     TEXT    NOT NULL,
     started_at       TEXT,
     finished_at      TEXT
@@ -226,6 +228,12 @@ Notes on the schema:
 - **`priority` is copied onto the task** at submit time so the queue query is
   a single index scan with no join. `type create --replace` updates pending
   tasks' priority in the same transaction so the copy never goes stale.
+- **`uid` is on types and tasks, not only submissions.** A type's owner is
+  whoever created it; a task's owner is its submitter, copied at submit time
+  for the same reason as priority: the batch query and the scoped Store
+  queries (8.0) match on it without a join, and a row carries its owner
+  wherever it goes. `-1` means no owner was recorded, which the policy treats
+  as belonging to nobody.
 - **`rowid` is the tie-breaker** for submission order. It is monotonic within
   a database as long as we never delete the highest row and reuse it, which
   SQLite only does if `AUTOINCREMENT` is absent and the max row is deleted. Use
@@ -238,8 +246,10 @@ Notes on the schema:
 - **`exit_code` and `signal`** are separate columns. `Popen.returncode` is
   negative for a signal; the runner splits it into the two columns so status
   can print `signal=TERM` without decoding.
-- **Schema versioning:** `meta.schema_version`. Version 1 ships; a future
-  version runs an in-process migration on open. Refuse to open a newer schema.
+- **Schema versioning:** `meta.schema_version`. Version 3 is current:
+  version 2 added `uid` and `user` to submissions, version 3 added `uid` to
+  types and tasks. Older databases are migrated forward in process on open,
+  with `-1` for every owner column they lacked; a newer schema is refused.
 
 ### 4.2 Connection handling
 
@@ -614,7 +624,7 @@ then, for the batch:
 
 ```sql
 SELECT * FROM tasks
-WHERE state = 'pending' AND type = ? AND cwd = ? AND rowid > ?
+WHERE state = 'pending' AND type = ? AND cwd = ? AND uid = ? AND rowid > ?
 ORDER BY priority DESC, rowid ASC
 LIMIT ?;          -- tasks_per_invocation - 1, or no LIMIT with -m
 ```
@@ -622,6 +632,10 @@ LIMIT ?;          -- tasks_per_invocation - 1, or no LIMIT with -m
 **Decision:** batch-mates must share the head's `priority` too, otherwise a
 high-priority head could sweep up low-priority tasks ahead of other
 high-priority work. Add `AND priority = ?` to the second query.
+
+**Decision:** batch-mates share the head's `uid`. A batch is one process with
+one identity, so its members must have one owner; the policy (8.0) then
+judges the whole batch at once.
 
 **Solo tasks.** If the head has `solo = 1`, the batch is the head alone and
 the second query is skipped. The second query also carries `AND solo = 0`,
@@ -652,7 +666,7 @@ keeps the invariant that a running process always corresponds to
 | Step | Event or command | On failure |
 |------|------------------|------------|
 | 1 | shell reads the view: head, type, mates | nothing |
-| 2 | `update` on `Tick`: `select_batch` applies 6.4 and `fit_batch` | head alone too big or type gone: `FailPending(126)`; the resulting `PendingFailed` tries the next head |
+| 2 | `update` on `Tick`: `select_batch` applies the policy (8.0), 6.4 and `fit_batch` | type gone, type or any task not owned by the daemon's uid, or head alone too big: `FailPending(126)`; the resulting `PendingFailed` tries the next head |
 | 3 | command `ReserveAndSpawn`: `runner.launch` enters `with Reservation(...)` | `ReservationError` (not daemon-gone): event `Refused`, wait for a tick or a child exit. `DaemonNotRunningError`: event `ReservedGone`, fatal (7.7) |
 | 4 | open log, `reservation.popen(...)` | `FileNotFoundError`: event `SpawnFailed(127)`. `PermissionError`/`OSError`: `SpawnFailed(126)` |
 | 5 | leave the `with`; event `Launched(batch, pid, log)` | nothing; the child now holds the only lease copy |
@@ -799,10 +813,11 @@ reads on its behalf. Three reasons, in order of weight:
 
 1. **Identity is a kernel fact.** The daemon reads the caller's uid with
    `SO_PEERCRED` (Linux) or `LOCAL_PEERCRED` (macOS) from the accepted
-   socket and records it on the submission, with the name resolved from the
-   passwd database by the daemon. The CLI cannot send a uid; the method does
-   not take one. Self-reported identity is wrong for accounting and for any
-   future per-user execution scheme, and this removes it entirely.
+   socket and records it as the owner of every type and submission the
+   caller creates, with the name resolved from the passwd database by the
+   daemon. The CLI cannot send a uid; the methods do not take one.
+   Self-reported identity is wrong for accounting and wrong as the basis of
+   any execution policy, and this removes it entirely.
 2. **One writer.** Nothing but the daemon touches the database or the logs,
    so they are `0700`/`0600` under the daemon's account and there is no
    shared-sqlite permission story (WAL readers need write access to `-shm`,
@@ -816,8 +831,10 @@ small set of methods (`get_type`, `put_type`, `create_submission`, `tasks`,
 `cancel`, `clear`, `resubmit`, `read_logs`, ...). `store.LocalStore`
 implements them on the daemon side over `db` and the logs directory;
 `client.Client` implements them over the socket by forwarding the method name
-and arguments. `create_submission` on `LocalStore` takes the uid from the
-connection, so a client calling it with `uid=` gets a `TypeError` back.
+and arguments. `create_submission` and `put_type` on `LocalStore` take the
+owner's uid from the connection, so a client calling with `uid=` gets a
+`TypeError` back, and every `LocalStore` method passes that uid down to `db`
+so a caller sees and touches only its own types, submissions and tasks.
 
 **Wire format** (`protocol.py`): newline-delimited JSON over a stream socket.
 Request `{"id", "v", "method", "args", "kwargs"}`, response `{"id", "result"}`
@@ -837,10 +854,28 @@ the `Tick` that follows every wakeup lets the machine see what changed, which
 also means a submission launches at once instead of on the next poll. A
 client that connects and sends nothing costs one fd and no time.
 
-**Access control** is not in this layer yet. Every member of the socket's
-group may call every method on every task. Per-caller rules (your own tasks
-only, an admin group) are a small addition on `LocalStore` once the uid is
-there, which it now is.
+**The single-user policy** (`policy.py`) is the first and so far only
+access rule, written as pure functions so it is tested without a socket, a
+database or a process, and applied at three points:
+
+1. *Admission*, in `server.Listener._accept`: `policy.admits(peer_uid,
+   daemon_uid)` is true only for the daemon's own uid. Anyone else is closed
+   before a byte is read, and the daemon logs who it was. The socket is
+   `0600` as well, so in practice another user never gets that far.
+2. *Scope*, in `store.LocalStore`: every query carries the caller's uid,
+   which after admission is the daemon's own. Rows with another owner, or
+   with none, are invisible and untouchable through the socket.
+3. *Launch*, in `machine.select_batch`: `policy.launch_refusal(batch, type,
+   daemon_uid)` must return nothing before a `ReserveAndSpawn` is issued. A
+   type or task owned by anyone else, or by nobody (`uid = -1`), fails with
+   `FailPending(126)` and a note saying whose it was. This is what protects a
+   daemon pointed at a database it did not write: nothing in it runs with
+   this user's identity. The shell never decides; it performs and logs.
+
+`policy.daemon_uid()` is the one source of who the daemon is; the shell asks
+it once at startup and puts the answer on the `Machine`. Any later policy
+(several users on one queue, an administrator role) is a change to this
+module and the three call sites, and is deliberately not designed here.
 
 ### 8.1 docopt document
 
@@ -891,7 +926,7 @@ Usage:
 Append -- <script...> to `type create`.
 
 Options:
-    --socket=<path>     backlogd's socket [default: BACKLOG_SOCKET, then the machine-wide or per-user runtime socket].
+    --socket=<path>     backlogd's socket [default: BACKLOG_SOCKET, then $XDG_RUNTIME_DIR/backlogd.sock].
     --replace           Replace an existing type instead of failing.
     --priority=<p>      Integer priority, higher first [default: 0].
     -N <k>              Arguments per task. Defaults to the highest {N} in the script, or 1.
