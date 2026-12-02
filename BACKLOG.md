@@ -40,20 +40,31 @@ socket as the only shared surface, and the submitter's uid recorded from the
 kernel. What is missing is the execution identity story and the access rules
 that follow from it.
 
-- [ ] **Decide how tasks run under the submitter's identity.** Constraints we
-      have settled: `backlogd` is never root and never holds `CAP_SETUID`; it
-      execs whatever is in the queue, so any privilege it has belongs to every
-      submitter. Candidates on the table (PLAN 10):
-      - keep running every task as the `backlog` account (what `main` does),
-        with the group as the trust boundary;
-      - an unprivileged scheduler that execs nothing plus a per-user launcher
-        agent running as each user, receiving claimed batches (and making or
-        receiving the reservation) over the socket, authenticated by peer
-        credentials. Costs each user a running agent and lingering; the CLI
-        could start one on demand.
-      Cron, at, PBS, SGE and slurmd all did root-and-setuid behind an
-      authenticated spool; Slurm's controller and HTCondor's slot users are
-      the unprivileged precedents.
+- [ ] **Decide how tasks run under the submitter's identity.** Unsettled.
+      What is settled: the submitter's uid comes from the kernel (done), and
+      whatever execs tasks must only ever do so for an authenticated
+      submitter. The daemon execs whatever is in the queue, so any privilege
+      it holds is handed to every submitter unless the submission channel is
+      authenticated; with the socket and peer credentials it now is. Three
+      candidates (PLAN 10):
+      - **Dedicated account.** Keep running every task as `backlog`, with the
+        group as the trust boundary. What `main` does. Simplest; files and
+        working directories belong to the service account.
+      - **Traditional Unix.** `backlogd` (or a small privileged launcher
+        beside an unprivileged scheduler, OpenSSH- or Slurm-style) runs as
+        root and does `initgroups`/`setgid`/`setuid` to the authenticated
+        submitter before `exec`, as cron, at, PBS, SGE and slurmd do. Zero
+        per-user setup; tasks run whether or not the user is logged in. Cost:
+        root code we own, reviewed like a setuid helper; refuse system uids,
+        `no_new_privs`, umask set explicitly.
+      - **Modern runner.** An unprivileged scheduler that execs nothing plus
+        a per-user launcher agent running as each user, receiving claimed
+        batches over the socket, authenticated by peer credentials. No
+        privileged code anywhere. Cost: each user runs an agent and needs
+        lingering; the CLI could start one on demand; tasks wait if the
+        agent is gone.
+      Slurm's controller and HTCondor's slot users are the unprivileged
+      precedents; cron and at are the traditional ones.
 - [ ] Access control on the socket: a caller may cancel, clear and resubmit
       only submissions carrying their uid; an admin group may touch anything;
       decide who may create and replace types.
