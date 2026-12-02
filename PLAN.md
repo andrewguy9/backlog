@@ -78,16 +78,14 @@ backlog/
     env.py            venv environment, PR_SET_PDEATHSIG preexec
     cli.py            `backlog` entry point (docopt); a socket client, never opens the database
     protocol.py       wire format: newline JSON, tagged model objects, peer_uid()
-    store.py          the Store interface the CLI programs against; LocalStore over db + logs
+    policy.py         the single-user policy as pure functions: daemon_uid, admits, launch_refusal
+    store.py          the Store interface the CLI programs against; LocalStore over db + logs, scoped to one owner
     server.py         daemon side of the socket: dispatch, Listener for the shell's select loop
     client.py         CLI side: Store over the socket
     machine.py        the daemon's functional core: update(state, view, event) -> (state, commands)
     daemon.py         `backlogd` entry point (docopt) and the imperative shell around machine.update
     runner.py         launch one batch: reservation, popen, log header
     format.py         status table rendering
-  deploy/
-    backlogd.service       systemd user unit
-    com.backlog.backlogd.plist   launchd agent
   tests/
     test_constraints.py
     test_script.py
@@ -95,6 +93,9 @@ backlog/
     test_cli.py
     test_inputs.py
     test_watch.py
+    test_paths.py          discovery order, private modes, schema migration
+    test_protocol.py       wire format, peer_uid, dispatch, the real listener
+    test_policy.py         the policy's pure functions
     test_machine.py        the functional core: events in, commands out, no IO
     test_integration.py    the shell, end to end against a real reserved (cpu-only config)
 ```
@@ -520,8 +521,7 @@ There is no startup probe of `reserved`. The SDK has no public status call
 (`_query_status` is private), and the first launch attempt surfaces
 `DaemonNotRunningError` anyway, which is fatal (7.4). With an empty queue a
 missing `reserved` goes unnoticed until work arrives, which is harmless. If
-operators want an early warning, `reserve-status --json` is the documented
-tool and a service unit can run it as a pre-start check.
+you want an early warning, `reserve-status --json` is the documented tool.
 
 ### 7.3 Functional core, imperative shell
 
@@ -1094,82 +1094,21 @@ so output pipes cleanly into `grep` and `awk`. Short ids are the first eight
 characters of the UUID. `progress(done, total)` renders the
 `[  7/100]` prefix the watcher uses, zero-padded to the width of `total`.
 
-## 10. Service files (`deploy/`) and INSTALL.md
+## 10. Running the daemon, and INSTALL.md
 
-The deployment story mirrors reserved's own: checked-in systemd units for a
-machine-wide service and a per-user service, a script that renders the
-launchd plist with absolute paths, and an `INSTALL.md` with install, verify,
-upgrade and remove steps per platform. The scope rule is in section 3: on
-shared hardware, one machine-wide `backlogd` and one queue.
+There are no service files. `backlogd` is started in a terminal, as the user,
+and lives as long as that terminal (or the `tmux`, `screen` or `nohup` around
+it). INSTALL.md has the install, run, verify, upgrade and remove steps.
 
-**systemd system unit** (`deploy/systemd/system/backlogd.service`, installed
-to `/etc/systemd/system/`): `User=backlog`, `Group=gpu-users`, `UMask=0077`,
-`StateDirectory=backlog` with `StateDirectoryMode=0700`,
-`RuntimeDirectory=backlog` with `RuntimeDirectoryMode=0750`, and explicit
-`Environment=BACKLOG_HOME=/var/lib/backlog`,
-`Environment=BACKLOG_SOCKET=/run/backlog/backlogd.sock` and
-`Environment=RESERVED_SOCKET=/var/run/reserved.sock`. The database and logs
-are the daemon's alone; the socket is `0660 backlog:gpu-users`, so members of
-`gpu-users` may submit, and the daemon records each submitter's uid from the
-kernel (8.0). Every task runs as `backlog`. **The daemon must never be
-privileged**: it execs arbitrary command lines from that database, so root or
-`CAP_SETUID` in `backlogd` would hand root to every submitter. Whether and
-how tasks might run under the submitter's identity is an open decision (the
-candidates discussed: keep running as `backlog`; an unprivileged scheduler
-plus a per-user worker agent; a privileged launcher, which is ruled out). The
-recorded uid is what any of them keys on.
-
-**systemd user unit** (`deploy/systemd/user/backlogd.service`, installed to
-`~/.config/systemd/user/`):
-
-```
-[Unit]
-Description=backlog task daemon
-Wants=reserved.socket
-After=reserved.socket
-StartLimitIntervalSec=0
-
-[Service]
-Type=simple
-ExecStart="%h/.local/share/backlog/venv/bin/python" -m backlog.daemon
-#Environment=RESERVED_SOCKET=/var/run/reserved.sock
-#Environment=PATH=...
-Restart=on-failure
-RestartSec=5
-KillMode=mixed
-TimeoutStopSec=30
-
-[Install]
-WantedBy=default.target
-```
-
-`Wants=reserved.socket`, not `Requires=reserved.service`: the per-user
-reserved is socket-activated and its service may legitimately be inactive.
-`StartLimitIntervalSec=0` matters because `backlogd` exits 1 every time
-`reserved` goes away; with systemd's default rate limit, a `reserved` that
-takes longer than five retries to come back would leave `backlogd` parked in
-the failed state. `KillMode=mixed` sends `SIGTERM` to the daemon only, then
-`SIGKILL` to the whole cgroup after the timeout, which matches our shutdown
-sequence (7.7) with `--kill-grace` 10 and room to spare.
-
-**launchd agent**: `deploy/launchd/render_agent.py --venv DIR [--socket PATH] [--env K=V ...]`
-prints the plist to stdout with `ProgramArguments` of the venv's python and
-`-m backlog.daemon`, `RunAtLoad`, `KeepAlive {SuccessfulExit: false}`,
-`ThrottleInterval 5`, `ExitTimeOut 30`, stdout and stderr to
-`~/Library/Logs/backlogd.log`, and `EnvironmentVariables` carrying
-`RESERVED_SOCKET` and any `--env`. Rendering rather than shipping a static
-plist is what reserved does, and for the same reason: absolute paths and XML
-escaping for home directories with spaces or `&`. launchd signals only the
-daemon, so the daemon's own shutdown is what cleans up children on macOS.
-
-`tests/test_deploy.py` checks the renderer's output (paths, escaping, the
-`KeepAlive` shape, `plutil -lint` where available) and that both units carry
-the lines above that are easy to lose in an edit. `tests/test_paths.py`
-covers data-dir and socket discovery order, the private permission modes,
-and the schema migration from version 1. `tests/test_protocol.py` covers the
-wire format round trip, `peer_uid` on a socketpair, the server's dispatch
-(uid injection, a client that tries to pass `uid=`, unknown methods, bad
-lines) and the client against a real `Listener`.
+**Decision: no systemd units or launchd agents until the security story
+supports them.** An earlier revision shipped a machine-wide system unit, a
+per-user user unit and a launchd plist renderer. The machine-wide one implied
+a shared queue, which the single-user policy (8.0) rules out; the per-user
+ones were written against that shared-queue model, and a managed service
+that outlives the login session raises questions (who may start it, what
+environment its tasks inherit, lingering) that we have not answered. They
+come back one at a time, each with its own review, when the project needs
+them.
 
 ## 11. Tests
 
@@ -1259,6 +1198,20 @@ orphan failed with a note in its log; a second daemon on the same database
 refuses the lock; `--venv` sets `VIRTUAL_ENV` and `PATH` for the child. The
 suite takes about twenty seconds and runs by default; the `slow` marker is
 for deselecting it.
+
+**`test_paths.py`**: data-dir and socket discovery order, the private
+permission modes, and the schema migration from version 1 (owner columns
+arrive as "no owner").
+
+**`test_protocol.py`**: the wire format round trip, `peer_uid` on a
+socketpair, the server's dispatch (uid injection, a client that tries to pass
+`uid=`, unknown methods, bad lines), the client against a real `Listener`,
+and that the real listener's socket is `0600`.
+
+**`test_policy.py`**: the policy's pure functions. `admits` for the daemon's
+own uid, another uid, root and the no-owner value; `launch_refusal` for a
+batch and type the daemon owns, a foreign or unowned task, a foreign or
+unowned type, and a daemon with no uid.
 
 ## 12. Milestones
 

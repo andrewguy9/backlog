@@ -397,10 +397,9 @@ run's log and `--all` prints every run. Tasks in a batch share one log file.
 ## Installation
 
 backlog is a Python package with three dependencies: `docopt-ng`, `reserved`
-and `parsemonad`. Install one `backlogd` per submitting account. Priority is
-scheduled only across the tasks each daemon sees; a shared `reserved` service
-can still coordinate hardware across accounts. [INSTALL.md](INSTALL.md) has
-the per-user systemd and launchd recipes. The short version:
+and `parsemonad`. One `backlogd` per user, started in a terminal; there are
+no service files in this release. [INSTALL.md](INSTALL.md) has the install,
+run, verify, upgrade and remove steps. The short version:
 
 ```bash
 python3 -m venv ~/.local/share/backlog/venv
@@ -585,15 +584,15 @@ prefix works.
 
 ## Daemon
 
-`backlogd` runs as a per-user systemd service on Linux, a launchd agent on
-macOS, or directly from the command line. The current **single-user policy**
-has two checks: it accepts socket connections only from its own UID, which it
-reads from the kernel's peer credentials, and it launches a batch only if
-every task was submitted by that same UID. The CLI cannot provide an identity
-in its request. Mismatched and unknown owners fail without execution. A
-dedicated system account may also run backlogd, but only that account can
-submit jobs to it. Future policies may define different admission and launch
-rules; they are not implemented yet. See [INSTALL.md](INSTALL.md).
+`backlogd` runs from the command line, as you, for as long as its terminal
+does. It serves one user: the **single-user policy** has two checks. The
+daemon accepts a socket connection only from its own uid, which it reads from
+the kernel's peer credentials, and it launches a batch only if the type and
+every task in it are owned by that same uid. The CLI cannot name an identity
+in a request; owners are recorded by the daemon from the connection. A type
+or task owned by anyone else, or by nobody, fails with exit 126 instead of
+running. Other policies may follow; none are implemented. See
+[INSTALL.md](INSTALL.md).
 
 Tasks are recorded in a local sqlite file and move through a state machine:
 
@@ -638,9 +637,8 @@ if `backlogd` itself crashes.
 If `reserved` restarts, every lease is lost and backlog can no longer promise
 collision avoidance. To notice this, `backlogd` holds one zero-size sentinel
 reservation of its own and checks it on every pass. When the sentinel
-expires, `backlogd` kills its children and exits non-zero. The service
-manager can restart it, and the startup sweep below marks the interrupted
-tasks as failed.
+expires, `backlogd` kills its children and exits non-zero. Start it again,
+and the startup sweep below marks the interrupted tasks as failed.
 
 ### Single daemon
 
