@@ -3,6 +3,7 @@ import io
 import pytest
 
 from backlog import db, watch
+from backlog.store import LocalStore
 from backlog.model import BySubmission, ByType, State
 from tests.conftest import make_type
 
@@ -34,7 +35,7 @@ def test_submission_watch(conn):
     finish(conn, a, State.SUCCESS, 0)
     out = io.StringIO()
     steps = Steps([lambda: finish(conn, b, State.FAILURE, 3), lambda: finish(conn, c, State.CANCELLED, None, 15)])
-    rc = watch.run(conn, BySubmission(sid), out, io.StringIO(), sleep=steps)
+    rc = watch.run(LocalStore(conn, ""), BySubmission(sid), out, io.StringIO(), sleep=steps)
     lines = out.getvalue().splitlines()
     assert lines[0].startswith(f"[1/3]  {a.id[:8]}  a  success")
     assert lines[1].startswith(f"[2/3]  {b.id[:8]}  b  failure  exit=3")
@@ -50,7 +51,7 @@ def test_counter_width_and_exit_cap(conn):
     for x in db.tasks(conn, BySubmission(sid)):
         finish(conn, x, State.FAILURE, 1)
     out = io.StringIO()
-    rc = watch.run(conn, BySubmission(sid), out, sleep=Steps([]))
+    rc = watch.run(LocalStore(conn, ""), BySubmission(sid), out, sleep=Steps([]))
     assert out.getvalue().splitlines()[0].startswith("[  1/300]")
     assert rc == 254
 
@@ -64,7 +65,7 @@ def test_detach(conn):
     def interrupt(_):
         raise KeyboardInterrupt
 
-    rc = watch.run(conn, BySubmission(sid), io.StringIO(), err, sleep=interrupt)
+    rc = watch.run(LocalStore(conn, ""), BySubmission(sid), io.StringIO(), err, sleep=interrupt)
     assert rc == 130
     assert f"backlog task watch -s {sid[:8]}" in err.getvalue()
     assert f"backlog task cancel -s {sid[:8]}" in err.getvalue()
@@ -90,7 +91,7 @@ def test_type_watch_grows_and_skips_history(conn):
         for x in holder["new"]:
             finish(conn, x, State.SUCCESS, 0)
 
-    rc = watch.run(conn, ByType("t"), out, err, sleep=Steps([add_more, finish_rest]))
+    rc = watch.run(LocalStore(conn, ""), ByType("t"), out, err, sleep=Steps([add_more, finish_rest]))
     lines = out.getvalue().splitlines()
     assert "old" not in out.getvalue()
     assert lines[0].startswith("[ 1/10]")  # total grew to 10 before the first report
@@ -101,7 +102,7 @@ def test_type_watch_grows_and_skips_history(conn):
 def test_type_watch_nothing_pending(conn):
     db.put_type(conn, make_type(), False)
     out = io.StringIO()
-    assert watch.run(conn, ByType("t"), out, sleep=Steps([])) == 0
+    assert watch.run(LocalStore(conn, ""), ByType("t"), out, sleep=Steps([])) == 0
     assert out.getvalue() == "t: nothing pending\n"
 
 
@@ -114,5 +115,5 @@ def test_type_watch_detach_message(conn):
     def interrupt(_):
         raise KeyboardInterrupt
 
-    assert watch.run(conn, ByType("t"), io.StringIO(), err, sleep=interrupt) == 130
+    assert watch.run(LocalStore(conn, ""), ByType("t"), io.StringIO(), err, sleep=interrupt) == 130
     assert "backlog task watch t to reattach, backlog task cancel t" in err.getvalue()

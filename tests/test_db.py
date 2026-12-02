@@ -6,7 +6,7 @@ from tests.conftest import make_type
 
 
 def test_schema_and_version(conn):
-    assert conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == "1"
+    assert conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == str(db.SCHEMA_VERSION)
     names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"types", "submissions", "tasks", "meta"} <= names
 
@@ -54,8 +54,8 @@ def test_resolve_id(conn):
     with pytest.raises(db.DbError, match="no task matches"):
         db.resolve_id(conn, "tasks", "zzzz")
     # Force an ambiguity.
-    conn.execute("UPDATE tasks SET id = 'aaaa-1' WHERE id=?", (ids[0],))
-    conn.execute("UPDATE tasks SET id = 'aaaa-2' WHERE id=?", (ids[1],))
+    conn.execute("UPDATE tasks SET id = 'aaaa-1' WHERE id = :id", {"id": ids[0]})
+    conn.execute("UPDATE tasks SET id = 'aaaa-2' WHERE id = :id", {"id": ids[1]})
     with pytest.raises(db.DbError, match="ambiguous"):
         db.resolve_id(conn, "tasks", "aaaa")
 

@@ -2,40 +2,39 @@
 
 from __future__ import annotations
 
-import glob
 import os
-import sqlite3
 import sys
 from typing import IO
 
 from docopt import DocoptExit, docopt
 
-from backlog import __version__, db, format, inputs, paths, script, watch
+from backlog import __version__, client, db, format, inputs, paths, script, watch
 from backlog.model import BySubmission, ByType, Selector, State, Type, now
 
 USAGE = """backlog
 
 Usage:
-    backlog type create [--db=<path>] [--replace] [--priority=<p>] [-N <k>] [-n <k> | -m] [--venv=<dir>] <name> <requirements>
-    backlog type list [--db=<path>]
-    backlog type show [--db=<path>] <name>
-    backlog task create [--db=<path>] [--async] [--dry-run] [--null] [-a <file>] [--colsep=<regex>] <type> [--] [<args>...]
-    backlog task watch [--db=<path>] (<type> | --submission=<id>)
-    backlog task status [--db=<path>] [--success|--failure|--pending|--in-progress|--cancelled] (<type> | --submission=<id>)
-    backlog task clear [--db=<path>] [--success|--failure|--pending|--cancelled] (<type> | --submission=<id>)
-    backlog task resubmit [--db=<path>] [--failure|--cancelled] [--batch] (<type> | --submission=<id>)
-    backlog task resubmit [--db=<path>] [--batch] <id>...
-    backlog task cancel [--db=<path>] [--pending|--in-progress] (<type> | --submission=<id>)
-    backlog task cancel [--db=<path>] <id>...
-    backlog task logs [--db=<path>] [--all] <id>
-    backlog submission list [--db=<path>] [<type>]
+    backlog type create [--socket=<path>] [--replace] [--priority=<p>] [-N <k>] [-n <k> | -m] [--venv=<dir>] <name> <requirements>
+    backlog type list [--socket=<path>]
+    backlog type show [--socket=<path>] <name>
+    backlog task create [--socket=<path>] [--async] [--dry-run] [--null] [-a <file>] [--colsep=<regex>] <type> [--] [<args>...]
+    backlog task watch [--socket=<path>] (<type> | --submission=<id>)
+    backlog task status [--socket=<path>] [--success|--failure|--pending|--in-progress|--cancelled] (<type> | --submission=<id>)
+    backlog task clear [--socket=<path>] [--success|--failure|--pending|--cancelled] (<type> | --submission=<id>)
+    backlog task resubmit [--socket=<path>] [--failure|--cancelled] [--batch] (<type> | --submission=<id>)
+    backlog task resubmit [--socket=<path>] [--batch] <id>...
+    backlog task cancel [--socket=<path>] [--pending|--in-progress] (<type> | --submission=<id>)
+    backlog task cancel [--socket=<path>] <id>...
+    backlog task logs [--socket=<path>] [--all] <id>
+    backlog submission list [--socket=<path>] [<type>]
     backlog (-h | --help)
     backlog --version
 
 Append -- <script...> to `type create`.
 
 Options:
-    --db=<path>         SQLite database. Defaults to BACKLOG_DB or the data dir.
+    --socket=<path>     backlogd's socket. Defaults to BACKLOG_SOCKET, then the
+                        machine-wide or per-user runtime socket (INSTALL.md).
     --replace           Replace an existing type instead of failing.
     --priority=<p>      Integer priority, higher first [default: 0].
     -N <k>              Arguments per task. Defaults to the highest {N} in the script, or 1.
@@ -53,7 +52,7 @@ Options:
     --batch             Let resubmitted tasks be batched again instead of running alone.
 """
 
-EXIT_OK, EXIT_REFUSED, EXIT_USAGE, EXIT_LOCKED = 0, 1, 2, 3
+EXIT_OK, EXIT_REFUSED, EXIT_USAGE, EXIT_NO_DAEMON = 0, 1, 2, 3
 
 STATE_FLAGS = {
     "--success": State.SUCCESS,
@@ -75,8 +74,8 @@ def _states(args) -> list[State] | None:
 
 def _selector(conn, args) -> Selector:
     if args["--submission"]:
-        return db.resolve_selector(conn, BySubmission(args["--submission"]))
-    return db.resolve_selector(conn, ByType(args["<type>"]))
+        return conn.resolve_selector(BySubmission(args["--submission"]))
+    return conn.resolve_selector(ByType(args["<type>"]))
 
 
 def _ids_or_type(conn, args) -> list[str] | None:
@@ -85,7 +84,7 @@ def _ids_or_type(conn, args) -> list[str] | None:
     is a list of id prefixes."""
     if args["<id>"]:
         return list(args["<id>"])
-    if args["<type>"] and db.get_type(conn, args["<type>"]) is None:
+    if args["<type>"] and conn.get_type(args["<type>"]) is None:
         return [args["<type>"]]
     return None
 
@@ -131,14 +130,14 @@ def type_create(conn, args, tail: list[str], out: IO[str]) -> int:
         name=args["<name>"], requirements=args["<requirements>"], script=tail, arity=arity,
         priority=_int(args["--priority"], "--priority"), max_args=max_args, fill=fill, venv=venv, created_at=now(),
     )
-    replaced = db.put_type(conn, t, replace=bool(args["--replace"]))
+    replaced = conn.put_type(t, replace=bool(args["--replace"]))
     print(f"{'replaced' if replaced else 'created'} type {t.name}", file=out)
     return EXIT_OK
 
 
 def type_list(conn, args, out: IO[str]) -> int:
     rows = []
-    for t in db.list_types(conn):
+    for t in conn.list_types():
         per = t.tasks_per_invocation()
         batching = "fill" if per is None else (f"x{per}" if per > 1 else "")
         rows.append([t.name, t.requirements, f"N={t.arity}", batching, format.args_text(t.script)])
@@ -147,7 +146,7 @@ def type_list(conn, args, out: IO[str]) -> int:
 
 
 def type_show(conn, args, out: IO[str]) -> int:
-    t = db.require_type(conn, args["<name>"])
+    t = conn.require_type(args["<name>"])
     per = t.tasks_per_invocation()
     lines = [
         f"name          {t.name}",
@@ -164,7 +163,7 @@ def type_show(conn, args, out: IO[str]) -> int:
 
 
 def task_create(conn, args, out: IO[str], err: IO[str], stdin: IO[str] | None) -> int:
-    t = db.require_type(conn, args["<type>"])
+    t = conn.require_type(args["<type>"])
     try:
         tasks = inputs.tasks_from(
             args["<args>"], file=args["-a"], null=bool(args["--null"]), colsep=args["--colsep"], arity=t.arity,
@@ -189,7 +188,7 @@ def task_create(conn, args, out: IO[str], err: IO[str], stdin: IO[str] | None) -
             i += n
         print("\n(batches shown as if the queue held only these tasks; the daemon batches by queue state)", file=out)
         return EXIT_OK
-    sid = db.create_submission(conn, t, cwd, tasks)
+    sid = conn.create_submission(t, cwd, tasks)
     if args["--async"]:
         print(sid, file=out)
         return EXIT_OK
@@ -201,29 +200,14 @@ def task_watch(conn, args, out: IO[str], err: IO[str]) -> int:
 
 
 def task_status(conn, args, out: IO[str]) -> int:
-    rows = [format.task_row(t) for t in db.tasks(conn, _selector(conn, args), _states(args))]
+    rows = [format.task_row(t) for t in conn.tasks(_selector(conn, args), _states(args))]
     if rows:
         print(format.table(rows), file=out)
     return EXIT_OK
 
 
-def _remove_logs(conn, dbpath: str, victims) -> None:
-    candidates: set[str] = set()
-    for t in victims:
-        if t.log:
-            candidates.add(t.log)
-        candidates.update(glob.glob(paths.log_path(dbpath, t.id, "*")))
-    still_used = db.logs_in_use(conn, candidates)
-    for p in candidates - still_used:
-        try:
-            os.remove(p)
-        except FileNotFoundError:
-            pass
-
-
-def task_clear(conn, args, out: IO[str], dbpath: str) -> int:
-    victims = db.clear(conn, _selector(conn, args), _states(args))
-    _remove_logs(conn, dbpath, victims)
+def task_clear(conn, args, out: IO[str]) -> int:
+    victims = conn.clear(_selector(conn, args), _states(args))
     rows = [format.task_row(t) for t in victims]
     if rows:
         print(format.table(rows), file=out)
@@ -235,7 +219,7 @@ def _by_ids(conn, ids: list[str], err: IO[str]):
     found, bad = [], False
     for prefix in ids:
         try:
-            t = db.get_task(conn, db.resolve_id(conn, "tasks", prefix))
+            t = conn.get_task(conn.resolve_id("tasks", prefix))
             assert t is not None
             found.append(t)
         except db.DbError as exc:
@@ -256,11 +240,11 @@ def task_resubmit(conn, args, out: IO[str], err: IO[str]) -> int:
             else:
                 print(f"error: task {format.short(t.id)} is {t.state}; only failed or cancelled tasks can be resubmitted", file=err)
                 bad = True
-        db.resubmit_rows(conn, ok, batch)
+        conn.resubmit_rows(ok, batch)
         for t in ok:
             print(f"{format.short(t.id)}  {format.args_text(t.args)}  pending{'' if batch else ' (solo)'}", file=out)
         return EXIT_REFUSED if bad else EXIT_OK
-    victims = db.resubmit(conn, _selector(conn, args), _states(args), batch)
+    victims = conn.resubmit(_selector(conn, args), _states(args), batch)
     for t in victims:
         print(f"{format.short(t.id)}  {format.args_text(t.args)}  pending{'' if batch else ' (solo)'}", file=out)
     return EXIT_OK
@@ -277,10 +261,10 @@ def task_cancel(conn, args, out: IO[str], err: IO[str]) -> int:
             else:
                 print(f"error: task {format.short(t.id)} is {t.state}; only pending or in_progress tasks can be cancelled", file=err)
                 bad = True
-        cancelled, requested = db.cancel_rows(conn, ok)
+        cancelled, requested = conn.cancel_rows(ok)
     else:
         bad = False
-        cancelled, requested = db.cancel(conn, _selector(conn, args), _states(args))
+        cancelled, requested = conn.cancel(_selector(conn, args), _states(args))
     for t in cancelled:
         print(f"{format.short(t.id)}  {format.args_text(t.args)}  cancelled", file=out)
     for t in requested:
@@ -288,40 +272,26 @@ def task_cancel(conn, args, out: IO[str], err: IO[str]) -> int:
     return EXIT_REFUSED if bad else EXIT_OK
 
 
-def task_logs(conn, args, out: IO[str], dbpath: str) -> int:
+def task_logs(conn, args, out: IO[str]) -> int:
     (prefix,) = args["<id>"]
-    t = db.get_task(conn, db.resolve_id(conn, "tasks", prefix))
-    assert t is not None
-    if args["--all"]:
-        files = sorted(glob.glob(paths.log_path(dbpath, t.id, "*")), key=os.path.getmtime)
-        if t.log and t.log not in files and os.path.exists(t.log):
-            files.append(t.log)
-        if not files:
-            raise Refused("no log yet")
-        for p in files:
-            print(f"==> {os.path.basename(p)} <==", file=out)
-            _cat(p, out)
-        return EXIT_OK
-    if not t.log or not os.path.exists(t.log):
-        raise Refused("no log yet")
-    _cat(t.log, out)
+    logs = conn.read_logs(conn.resolve_id("tasks", prefix), bool(args["--all"]))
+    for name, text in logs:
+        if args["--all"]:
+            print(f"==> {name} <==", file=out)
+        out.write(text)
+    out.flush()
     return EXIT_OK
-
-
-def _cat(path: str, out: IO[str]) -> None:
-    out.flush()
-    with open(path, "rb") as f:
-        data = f.read()
-    out.write(data.decode("utf-8", errors="replace"))
-    out.flush()
 
 
 def submission_list(conn, args, out: IO[str]) -> int:
     if args["<type>"]:
-        db.require_type(conn, args["<type>"])
+        conn.require_type(args["<type>"])
     rows = [
-        [format.short(r["id"]), r["type"], format.local_time(r["created_at"]), f"{r['done']}/{r['total']}", f"{r['failed']} failed"]
-        for r in db.list_submissions(conn, args["<type>"])
+        [
+            format.short(r["id"]), r["type"], r["user"] or "-", format.local_time(r["created_at"]),
+            f"{r['done']}/{r['total']}", f"{r['failed']} failed",
+        ]
+        for r in conn.list_submissions(args["<type>"])
     ]
     if rows:
         print(format.table(rows), file=out)
@@ -352,25 +322,22 @@ def main(argv: list[str] | None = None, out: IO[str] | None = None, err: IO[str]
         return EXIT_USAGE
     except SystemExit:
         return EXIT_OK  # --help / --version printed by docopt
-    dbpath = paths.db_path(args["--db"])
+    sock = paths.socket_path(args["--socket"])
     try:
-        paths.ensure_dirs(dbpath)
-        conn = db.open_db(dbpath)
+        conn = client.Client(sock)
         try:
-            return dispatch(conn, args, tail, out, err, stdin, dbpath)
+            return dispatch(conn, args, tail, out, err, stdin)
         finally:
             conn.close()
-    except (Refused, db.DbError) as exc:
+    except client.DaemonNotRunning as exc:
+        print(f"error: {exc}", file=err)
+        return EXIT_NO_DAEMON
+    except (Refused, db.DbError, client.ServerError) as exc:
         print(f"error: {exc}", file=err)
         return EXIT_REFUSED
-    except sqlite3.OperationalError as exc:
-        if "locked" in str(exc) or "busy" in str(exc):
-            print(f"error: database is locked: {dbpath}", file=err)
-            return EXIT_LOCKED
-        raise
 
 
-def dispatch(conn, args, tail, out, err, stdin, dbpath) -> int:
+def dispatch(conn, args, tail, out, err, stdin) -> int:
     if args["type"]:
         if args["create"]:
             return type_create(conn, args, tail, out)
@@ -386,13 +353,13 @@ def dispatch(conn, args, tail, out, err, stdin, dbpath) -> int:
     if args["status"]:
         return task_status(conn, args, out)
     if args["clear"]:
-        return task_clear(conn, args, out, dbpath)
+        return task_clear(conn, args, out)
     if args["resubmit"]:
         return task_resubmit(conn, args, out, err)
     if args["cancel"]:
         return task_cancel(conn, args, out, err)
     if args["logs"]:
-        return task_logs(conn, args, out, dbpath)
+        return task_logs(conn, args, out)
     raise AssertionError("unreachable")
 
 

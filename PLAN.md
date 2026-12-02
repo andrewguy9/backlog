@@ -68,7 +68,7 @@ backlog/
   PLAN.md
   backlog/
     __init__.py       version string
-    paths.py          data dir, db path, lock path, log dir, log path
+    paths.py          data dir, db path, lock path, log dir, log path, socket path
     db.py             schema, connection factory, every SQL statement
     model.py          State enum, Type and Task dataclasses, transitions
     constraints.py    adapter over reserved's parse_device_spec
@@ -76,8 +76,13 @@ backlog/
     inputs.py         task create input: argv, stdin, -a, --null, --colsep, chunking
     watch.py          submission or type watcher: progress lines, summary, exit code
     env.py            venv environment, PR_SET_PDEATHSIG preexec
-    cli.py            `backlog` entry point (docopt)
-    daemon.py         `backlogd` entry point (docopt) and the scheduler loop
+    cli.py            `backlog` entry point (docopt); a socket client, never opens the database
+    protocol.py       wire format: newline JSON, tagged model objects, peer_uid()
+    store.py          the Store interface the CLI programs against; LocalStore over db + logs
+    server.py         daemon side of the socket: dispatch, Listener for the shell's select loop
+    client.py         CLI side: Store over the socket
+    machine.py        the daemon's functional core: update(state, view, event) -> (state, commands)
+    daemon.py         `backlogd` entry point (docopt) and the imperative shell around machine.update
     runner.py         launch one batch: reservation, popen, log header
     format.py         status table rendering
   deploy/
@@ -90,8 +95,8 @@ backlog/
     test_cli.py
     test_inputs.py
     test_watch.py
-    test_daemon.py         loop with a fake reservation layer
-    test_integration.py    real reserved daemon, cpu-only config
+    test_machine.py        the functional core: events in, commands out, no IO
+    test_integration.py    the shell, end to end against a real reserved (cpu-only config)
 ```
 
 `pyproject.toml` declares two console scripts:
@@ -104,6 +109,8 @@ backlogd = "backlog.daemon:main"
 
 Only `script.py` imports `parsemonad`. The CLI never imports `reserved`. Only `daemon.py` and `runner.py` do, so
 `backlog task status` works on a machine where `reserved` is not running.
+`machine.py` imports neither `reserved`, `sqlite3`, `subprocess` nor
+`signal`; see 7.3.
 
 ## 3. Paths
 
@@ -112,16 +119,39 @@ one environment variable.
 
 | Item     | Default                                   | Override |
 |----------|-------------------------------------------|----------|
-| data dir | `$XDG_DATA_HOME/backlog` or `~/.local/share/backlog` | `BACKLOG_HOME` |
-| database | `<data dir>/backlog.db`                   | `--db` on both commands, or `BACKLOG_DB` |
+| data dir | `/var/lib/backlog` if it exists (machine-wide queue), else `$XDG_DATA_HOME/backlog` or `~/.local/share/backlog` | `BACKLOG_HOME` |
+| database | `<data dir>/backlog.db`                   | `--db` on `backlogd`, or `BACKLOG_DB` |
 | lock     | `<database>.lock`                         | derived from the database path |
 | logs     | `<directory of database>/logs/<task id>.<pid>.log` | derived from the database path |
+| socket   | `/run/backlog/backlogd.sock` if its directory exists, else `$XDG_RUNTIME_DIR/backlogd.sock`, else `/tmp/backlogd-<uid>.sock` | `--listen` on `backlogd`, `--socket` on `backlog`, or `BACKLOG_SOCKET` |
 
-**Decision:** same default on macOS and Linux. `~/Library/Application Support`
+The database, lock and logs are the daemon's alone (8.0). The CLI knows only
+the socket.
+
+**Decision:** same per-user default on macOS and Linux. `~/Library/Application Support`
 would be the macOS convention, but one path is easier to document and the
-README already says "the backlog data directory".
+README already says "the backlog data directory". The machine-wide directory
+is `/usr/local/var/backlog` on macOS, for symmetry, though no macOS
+system-service recipe exists.
 
-The CLI creates the data dir and the logs dir on first use with mode 0o700.
+**Decision: the machine-wide directory wins over the per-user one** when both
+could apply. A per-user database gets created by any CLI invocation, so if the
+per-user path were preferred, a user who ran `backlog` once before the shared
+install would silently keep submitting to a private queue no daemon drains.
+`BACKLOG_HOME` is the explicit opt-out for a private queue beside the shared
+one. This is the opposite of reserved's socket order (runtime dir, then
+system) and deliberately so.
+
+**Permissions** (`paths.ensure_dirs`): the data directory is created `0700`
+and the database `0600`, on every install, because only the daemon opens
+them. Existing modes are never changed. The socket is created `0660` with the
+daemon's primary group, which on the system install is `gpu-users`. The
+system unit runs with `UMask=0077`.
+
+**Scope** (user's rule): install `backlogd` so that it is accessible to all
+the services or users who need to coordinate to share the hardware. Priority
+is only scheduled across the tasks one daemon sees, so a multi-user box wants
+one queue. Section 10 and INSTALL.md.
 
 ## 4. Data model
 
@@ -152,6 +182,8 @@ CREATE TABLE IF NOT EXISTS submissions (
     id           TEXT PRIMARY KEY,   -- uuid4; the handle task create prints with --async
     type         TEXT NOT NULL REFERENCES types(name),
     cwd          TEXT NOT NULL,
+    uid          INTEGER NOT NULL DEFAULT -1,  -- the submitter, from the socket's peer credentials (8.0)
+    user         TEXT NOT NULL DEFAULT '',     -- that uid's name at submission time, resolved by the daemon
     created_at   TEXT NOT NULL
 );
 
@@ -230,6 +262,12 @@ Notes on the schema:
 
 Every write in `db.py` is one short transaction. The daemon never holds a
 transaction open across a `reserved` call or a `popen`.
+
+**Parameter binding.** Every statement binds with named placeholders
+(`:name`) from a dict, never `?` with a positional sequence, so each value
+is labelled at the call site and a column/value mismatch is visible. `IN`
+lists go through `db._in(name, values)`, which generates `:name0, :name1, ...`
+and the matching dict. `executemany` takes a list of dicts.
 
 ### 4.3 States and transitions
 
@@ -450,7 +488,7 @@ batch size; with `-n` it only ever shrinks it. It always keeps the head task;
 a head task that does not fit alone is a failure with exit code 126 and a log
 line explaining why, so it does not block the queue forever.
 
-## 7. The daemon (`daemon.py`, `runner.py`)
+## 7. The daemon (`machine.py`, `daemon.py`, `runner.py`)
 
 ### 7.1 Usage
 
@@ -458,14 +496,18 @@ line explaining why, so it does not block the queue forever.
 backlogd
 
 Usage:
-    backlogd [-t] [--db=<path>] [--poll=<seconds>] [--socket=<path>]
+    backlogd [-t] [--db=<path>] [--listen=<path>] [--poll=<seconds>] [--socket=<path>] [--kill-grace=<seconds>]
     backlogd (-h | --help)
 
 Options:
     -t                  Echo each command line to stderr as it starts.
     --db=<path>         SQLite database [default: from BACKLOG_DB or the data dir].
+    --listen=<path>     Socket the `backlog` CLI connects to [default: BACKLOG_SOCKET or the runtime dir].
     --poll=<seconds>    Seconds between scheduler passes [default: 1].
     --socket=<path>     reserved socket; passed through to the SDK.
+    --kill-grace=<seconds>
+                        Seconds between SIGTERM and SIGKILL on cancel or
+                        shutdown [default: 10].
 ```
 
 ### 7.2 Startup
@@ -490,19 +532,83 @@ missing `reserved` goes unnoticed until work arrives, which is harmless. If
 operators want an early warning, `reserve-status --json` is the documented
 tool and a service unit can run it as a pre-start check.
 
-### 7.3 Loop shape
+### 7.3 Functional core, imperative shell
+
+The daemon is a state machine, not a loop with decisions in it. Every
+mechanical trigger becomes an **event**, every decision is made by one pure
+function, and every effect is a **command** that the shell performs.
 
 ```python
-while not stopping:
-    handle_cancels()
-    reap()
-    if not launch_one():      # launched nothing: head missing or refused
-        sleep(poll)
+# machine.py
+def update(state: Machine, view: View, event: Event, now: float) -> tuple[Machine, list[Command]]
 ```
 
-One launch per pass on purpose. After a successful launch the loop goes
-straight round again, so a queue of small tasks fills the hardware at the
-rate of one `reserved` round trip each, and a refusal sleeps.
+`machine.py` imports nothing from `sqlite3`, `subprocess`, `signal` or
+`reserved`. Its vocabulary:
+
+| Events (in) | Produced by |
+|-------------|-------------|
+| `Tick` | the timer, and after any wakeup |
+| `ChildExited(pid, status)` | `Popen.poll()` after SIGCHLD |
+| `Launched(batch, pid, log_path)` / `Refused(batch)` / `SpawnFailed(batch, code, log_path)` / `ReservedGone(reason)` | the result of a `ReserveAndSpawn` command |
+| `Claimed(pid)` / `ClaimFailed(pid)` | the result of a `Claim` command |
+| `PendingFailed(batch)` | the result of a `FailPending` command |
+| `SentinelExpired(reason)` | `sentinel.check()` |
+| `StopRequested` | SIGTERM or SIGINT |
+
+| Commands (out) | Performed by the shell as |
+|----------------|---------------------------|
+| `ReserveAndSpawn(type, batch)` | `runner.launch` (7.5) |
+| `Claim(batch, pid, log_path)` | `db.try_claim` |
+| `Finish(outcomes)` | `db.finish` |
+| `FailPending(batch, code, log_path?, note?)` | write a `<id>.spawn.log` if needed, then `db.fail_pending` |
+| `Signal(pid, sig)` | `os.killpg` |
+| `Log(msg)` | stderr |
+| `Exit(code)` | leave the loop |
+
+The **view** is the database as `update` needs to see it, read by the shell
+immediately before each call: the head of the queue and its type, one
+batch's worth of the head's candidate batch-mates (7.4; `machine.mates_limit`
+says how many, so the shell never reads more than it can launch), the rowids of `in_progress` rows with a cancel
+pending, and the current rows of every running batch member. Reads come in
+through the view; writes go out as commands. The database is never touched
+from inside `update`.
+
+The **state** is small: running batches keyed by pid (each with its tasks,
+log path, whether the claim has been confirmed, when SIGTERM was sent, and an
+exit status that arrived before the claim result), plus `launching`
+(a `ReserveAndSpawn` is outstanding), `refused` (wait for a tick or a child
+exit before asking again), `stopping`, `fatal`, and the time the shutdown
+SIGTERM went out. ARG_MAX accounting is configuration on the state: the
+environment children will get and the limit to fit under.
+
+The **shell** (`daemon.py`) is a while loop:
+
+```python
+with runner.sentinel() as sentinel:
+    while True:
+        for ev in events(sentinel):      # StopRequested?, SentinelExpired?, ChildExited..., Tick
+            step(ev)                     # update, perform commands, feed results back until quiet
+        wait()                           # select() on a self-pipe fed by SIGCHLD/SIGTERM, timeout = poll
+```
+
+`step` re-reads the view before every `update` call, so a command that
+changes the database (a claim, a finish) is visible to the very next
+decision. The shell decides nothing: it does not know what a cancel is, what
+exit code means failure, or when to launch.
+
+Why this shape: the tests for ordering bugs (a child exiting before its claim
+is confirmed, a stop arriving while a reservation is in flight, a mate
+cancelled between launch and exit) are each a few lines calling `update`,
+and none of them needs a fake `reserved`. Everything stateful is tested once,
+against the real thing (section 11).
+
+**Launch pacing.** `Tick` launches at most one batch, but a `Claimed` or
+`PendingFailed` result immediately tries the next head, so a queue of small
+tasks fills the hardware at the rate of one `reserved` round trip each. A
+`Refused` sets `refused` and nothing is tried again until the next tick or
+the next child exit, whichever comes first; a child exit is exactly when
+capacity came back.
 
 ### 7.4 Claiming the head of the queue
 
@@ -550,32 +656,38 @@ release the reservation, and go round again. This is rare and cheap, and it
 keeps the invariant that a running process always corresponds to
 `in_progress` rows.
 
-**Order of operations on a launch**, with what is undone on failure at each
-step:
+**Order of operations on a launch**, as events and commands:
 
-| Step | On failure |
-|------|------------|
-| 1. select head and batch | nothing |
-| 2. `fit_batch` | head alone too big: mark head failure, exit 126, continue |
-| 3. enter `with Reservation(...)` | `ReservationError` (not daemon-gone): sleep, continue. `DaemonNotRunningError`: fatal (7.7) |
-| 4. open log, write command line | leave the `with`, mark batch failure 126 |
-| 5. `reservation.popen(...)` | `FileNotFoundError`: leave the `with`, mark failure 127. `PermissionError`: same, 126 |
-| 6. leave the `with` | nothing; the child now holds the only lease copy |
-| 7. claim rows | rowcount mismatch: kill child, continue |
-| 8. append to `running` | nothing |
+| Step | Event or command | On failure |
+|------|------------------|------------|
+| 1 | shell reads the view: head, type, mates | nothing |
+| 2 | `update` on `Tick`: `select_batch` applies 6.4 and `fit_batch` | head alone too big or type gone: `FailPending(126)`; the resulting `PendingFailed` tries the next head |
+| 3 | command `ReserveAndSpawn`: `runner.launch` enters `with Reservation(...)` | `ReservationError` (not daemon-gone): event `Refused`, wait for a tick or a child exit. `DaemonNotRunningError`: event `ReservedGone`, fatal (7.7) |
+| 4 | open log, `reservation.popen(...)` | `FileNotFoundError`: event `SpawnFailed(127)`. `PermissionError`/`OSError`: `SpawnFailed(126)` |
+| 5 | leave the `with`; event `Launched(batch, pid, log)` | nothing; the child now holds the only lease copy |
+| 6 | command `Claim`; event `Claimed` or `ClaimFailed` | `ClaimFailed`: command `Signal(pid, SIGKILL)`, drop the batch, try the next head |
+| 7 | on `Claimed`, try the next head | nothing |
+
+A `ChildExited` that arrives before the `Claimed` is held on the running
+entry and recorded when the claim result comes in, so a process that exits
+instantly is never lost and a `ClaimFailed` for an already-dead child sends
+no signal. The shell performs the claim synchronously right after the launch,
+so this ordering does not occur in practice; the machine handles it anyway.
 
 ### 7.5 Launching one batch (`runner.py`)
 
 ```python
 @dataclass
-class Running:
-    tasks: list[Task]
+class Spawned:
     child: subprocess.Popen
     log: IO[bytes]
-    cancel_sent_at: float | None = None
+    log_path: str
 ```
 
-There is no reservation field. `runner.launch(type, batch, trace) -> Running`:
+There is no reservation field. `runner.launch(type, batch, dbpath, socket_path, trace) -> Spawned | SpawnFailure`,
+with `reserved`'s exceptions propagating to the shell, which turns them into
+events (7.3). The shell keeps the `Spawned` keyed by pid; the machine's
+`Running` holds only the tasks, pid and log path:
 
 1. `argv = script.hydrate(type.script, [t.args for t in batch])`.
 2. `base_env = env.for_venv(os.environ, type.venv) if type.venv else dict(os.environ)`.
@@ -588,7 +700,7 @@ There is no reservation field. `runner.launch(type, batch, trace) -> Running`:
      open descriptor, so the rename does not disturb it.
 4. Leaving the `with` closes the daemon's copy of the lease. The child's
    inherited copy keeps the reservation alive until it exits.
-5. Return the `Running`.
+5. Return the `Spawned`.
 
 Details of the `popen` call:
 
@@ -616,56 +728,68 @@ does not have.
 
 ### 7.6 Reaping and restart detection
 
-For each `Running` whose `child.poll()` is not `None`:
+The shell polls each child after a SIGCHLD wakes it and sends
+`ChildExited(pid, rc)`. `machine.outcomes` then decides, from the view's
+current rows for that batch:
 
-1. `rc = child.returncode`. If `rc < 0`: `signal = -rc`, `exit_code = NULL`.
+1. `rc` is the status. If `rc < 0`: `signal = -rc`, `exit_code = NULL`.
    Else `exit_code = rc`, `signal = NULL`.
 2. Decide each task's new state:
    - `cancel_requested` set: `cancelled`.
    - else, if any batch-mate had `cancel_requested`: `pending` (clear `pid`
      and `started_at`; keep `log` so the partial run can be read).
    - else `success` if `rc == 0`, otherwise `failure`.
-3. Write all rows in one transaction, with `finished_at` and `pid NULL`.
-4. Close the log, remove from `running`. Nothing to release: the child's
-   exit already closed the last lease copy.
+3. Command `Finish(outcomes)`: one transaction, with `finished_at` and
+   `pid NULL`. A member whose row is no longer `in_progress` (cleared under
+   us) is skipped.
+4. The shell closes the log. Nothing to release: the child's exit already
+   closed the last lease copy.
 
 **Restart detection.** The README makes a `reserved` restart fatal, because
 after one the daemon's ledger is empty while our children still occupy
 hardware, and the next launch would collide. Since `backlogd` delegates every
 task lease to its child, it holds nothing it could `check()`. So at startup
 it acquires one **sentinel** reservation, `Reservation("backlogd", DeviceConstraint("cpu"))`
-with no RAM or compute, and keeps that one open for its lifetime. Each pass
-calls `check()` on it. `ReservationExpiredError` means `reserved` restarted:
-go to 7.7 with exit code 1. The sentinel is the only `check()` call in the
+with no RAM or compute, and keeps that one open for its lifetime. The shell
+calls `check()` on it at every wakeup. `ReservationExpiredError` becomes the
+event `SentinelExpired`, which is fatal: go to 7.7 with exit code 1. The sentinel is the only `check()` call in the
 program; task leases are never checked, since the child's exit releases them
 regardless. The cost is one zero-size entry named `backlogd` in
-`reserve-status`. **Assumption to confirm with the reserved team:** a
-constraint with no resources is accepted by the solver and the daemon.
+`reserve-status`. **Confirmed** against reserved 0.1.0: a constraint with no
+resources is accepted by the solver and the daemon.
 
 ### 7.7 Cancellation and shutdown
 
-`handle_cancels()` queries `SELECT rowid FROM tasks WHERE state='in_progress' AND cancel_requested=1`.
-For each `Running` that contains one of those rows and has no
-`cancel_sent_at`: `os.killpg(child.pid, SIGTERM)` and record the time. If a
-`Running` has had `cancel_sent_at` for more than `kill_grace` seconds
-(default 10, not a flag in v1) and is still alive: `os.killpg(child.pid, SIGKILL)`.
-The reap pass then handles it like any other exit.
+On every `Tick` the view carries the rowids of `in_progress` rows with
+`cancel_requested = 1`. For each running batch that contains one and has no
+`cancel_sent_at`: command `Signal(pid, SIGTERM)` and record the time in the
+state. If a batch has had `cancel_sent_at` for more than `kill_grace`
+seconds (`--kill-grace`, default 10) and is still running: `Signal(pid, SIGKILL)`.
+The eventual `ChildExited` is handled like any other exit.
 
-**Shutdown** on `SIGTERM` or `SIGINT`, or on a fatal `reserved` error:
+**Shutdown** on `StopRequested` (SIGTERM or SIGINT), `ReservedGone`, or
+`SentinelExpired`:
 
-1. Set `stopping`. Stop launching.
-2. `SIGTERM` every running process group.
-3. Wait up to `kill_grace`, polling, then `SIGKILL` the survivors.
-4. Reap normally, which records exit codes and marks tasks `failure` (they
-   were not cancelled by a user) unless a cancel was pending.
-5. Close the sentinel and the lock, exit 0 for a signal, 1 for a `reserved`
-   failure. Task leases need nothing: the killed children closed them.
+1. Set `stopping`; no further `ReserveAndSpawn` is issued. If nothing is
+   running, `Exit` at once.
+2. `Signal(pid, SIGTERM)` for every running batch; record `stop_sent_at`.
+3. Each later `Tick` past `kill_grace` sends `SIGKILL` to the survivors.
+4. Each `ChildExited` is recorded normally, which marks tasks `failure`
+   (they were not cancelled by a user) unless a cancel was pending. When the
+   last one is gone: `Exit(0)` for a signal, `Exit(1)` for a `reserved`
+   failure.
+5. The shell closes the sentinel and the lock. Task leases need nothing:
+   the killed children closed them.
+
+A `Launched` that arrives after `stopping` was set (the reservation was in
+flight when the stop came) is still claimed, then terminated, so its exit is
+recorded like the rest.
 
 Step 4 is why a clean shutdown leaves no `in_progress` rows and the startup
 sweep only ever sees real crashes.
 
 `SIGHUP` is ignored in v1. There is nothing to reload: types are read from the
-database on every pass.
+database on every view.
 
 ### 7.8 What the daemon never does
 
@@ -675,6 +799,57 @@ database on every pass.
 - It never runs a shell. `argv` goes to `Popen` as a list.
 
 ## 8. The CLI (`cli.py`)
+
+### 8.0 The CLI is a client
+
+The CLI never opens the database. It connects to `backlogd`'s Unix socket and
+every command is a request; the daemon does the sqlite work and the log file
+reads on its behalf. Three reasons, in order of weight:
+
+1. **Identity is a kernel fact.** The daemon reads the caller's uid with
+   `SO_PEERCRED` (Linux) or `LOCAL_PEERCRED` (macOS) from the accepted
+   socket and records it on the submission, with the name resolved from the
+   passwd database by the daemon. The CLI cannot send a uid; the method does
+   not take one. Self-reported identity is wrong for accounting and for any
+   future per-user execution scheme, and this removes it entirely.
+2. **One writer.** Nothing but the daemon touches the database or the logs,
+   so they are `0700`/`0600` under the daemon's account and there is no
+   shared-sqlite permission story (WAL readers need write access to `-shm`,
+   group-writable files, umask coordination) to get right.
+3. **A missing daemon is an error, not a hang.** `backlog` exits 3 with
+   `backlogd is not running (no daemon at <path>)` instead of a watcher that
+   waits forever for nobody.
+
+**Interface** (`store.Store`): the CLI and the watcher are written against a
+small set of methods (`get_type`, `put_type`, `create_submission`, `tasks`,
+`cancel`, `clear`, `resubmit`, `read_logs`, ...). `store.LocalStore`
+implements them on the daemon side over `db` and the logs directory;
+`client.Client` implements them over the socket by forwarding the method name
+and arguments. `create_submission` on `LocalStore` takes the uid from the
+connection, so a client calling it with `uid=` gets a `TypeError` back.
+
+**Wire format** (`protocol.py`): newline-delimited JSON over a stream socket.
+Request `{"id", "v", "method", "args", "kwargs"}`, response `{"id", "result"}`
+or `{"id", "error": {"type", "message"}}`. `Task`, `Type`, `Submission`,
+`ByType`, `BySubmission` travel as `{"__dc__": name, ...fields}`; `State` as
+`{"__enum__": "State", "value"}`, tagged in a pre-pass because `json.dumps`
+would print a `StrEnum` as a bare string. `DbError`, `SchemaTooNew` and
+`IllegalTransition` are re-raised by the client as themselves; anything else
+as `client.ServerError`. Only `Store` method names are dispatched; the
+daemon-internal `db` functions (`claim`, `finish`, `sweep_orphans`) are not
+reachable.
+
+**Where it runs** (`server.Listener`): the shell's `select` (7.3) includes
+the listening socket and every client connection. Requests are served inside
+`_wait`, synchronously, as the CLI used to serve itself against the database;
+the `Tick` that follows every wakeup lets the machine see what changed, which
+also means a submission launches at once instead of on the next poll. A
+client that connects and sends nothing costs one fd and no time.
+
+**Access control** is not in this layer yet. Every member of the socket's
+group may call every method on every task. Per-caller rules (your own tasks
+only, an admin group) are a small addition on `LocalStore` once the uid is
+there, which it now is.
 
 ### 8.1 docopt document
 
@@ -725,7 +900,7 @@ Usage:
 Append -- <script...> to `type create`.
 
 Options:
-    --db=<path>         SQLite database [default: from BACKLOG_DB or the data dir].
+    --socket=<path>     backlogd's socket [default: BACKLOG_SOCKET, then the machine-wide or per-user runtime socket].
     --replace           Replace an existing type instead of failing.
     --priority=<p>      Integer priority, higher first [default: 0].
     -N <k>              Arguments per task. Defaults to the highest {N} in the script, or 1.
@@ -910,7 +1085,7 @@ prefix length is 4 to avoid accidental matches on a single character.
 | 0    | done |
 | 1    | request refused: unknown type or id, running task, chunking remainder |
 | 2    | usage error (docopt) |
-| 3    | database locked for longer than the busy timeout |
+| 3    | `backlogd` is not running, or its socket is not reachable |
 | 0..253, 254 | `task create` (without `--async`) and `task watch`: number of failed tasks, 254 meaning more than 253. parallel's convention. |
 | 130  | `task create` or `task watch` detached by `Ctrl-C` |
 
@@ -928,18 +1103,46 @@ so output pipes cleanly into `grep` and `awk`. Short ids are the first eight
 characters of the UUID. `progress(done, total)` renders the
 `[  7/100]` prefix the watcher uses, zero-padded to the width of `total`.
 
-## 10. Service files (`deploy/`)
+## 10. Service files (`deploy/`) and INSTALL.md
 
-**systemd user unit** (`~/.config/systemd/user/backlogd.service`):
+The deployment story mirrors reserved's own: checked-in systemd units for a
+machine-wide service and a per-user service, a script that renders the
+launchd plist with absolute paths, and an `INSTALL.md` with install, verify,
+upgrade and remove steps per platform. The scope rule is in section 3: on
+shared hardware, one machine-wide `backlogd` and one queue.
+
+**systemd system unit** (`deploy/systemd/system/backlogd.service`, installed
+to `/etc/systemd/system/`): `User=backlog`, `Group=gpu-users`, `UMask=0077`,
+`StateDirectory=backlog` with `StateDirectoryMode=0700`,
+`RuntimeDirectory=backlog` with `RuntimeDirectoryMode=0750`, and explicit
+`Environment=BACKLOG_HOME=/var/lib/backlog`,
+`Environment=BACKLOG_SOCKET=/run/backlog/backlogd.sock` and
+`Environment=RESERVED_SOCKET=/var/run/reserved.sock`. The database and logs
+are the daemon's alone; the socket is `0660 backlog:gpu-users`, so members of
+`gpu-users` may submit, and the daemon records each submitter's uid from the
+kernel (8.0). Every task runs as `backlog`. **The daemon must never be
+privileged**: it execs arbitrary command lines from that database, so root or
+`CAP_SETUID` in `backlogd` would hand root to every submitter. Whether and
+how tasks might run under the submitter's identity is an open decision (the
+candidates discussed: keep running as `backlog`; an unprivileged scheduler
+plus a per-user worker agent; a privileged launcher, which is ruled out). The
+recorded uid is what any of them keys on.
+
+**systemd user unit** (`deploy/systemd/user/backlogd.service`, installed to
+`~/.config/systemd/user/`):
 
 ```
 [Unit]
 Description=backlog task daemon
-After=reserved.service
-Requires=reserved.service
+Wants=reserved.socket
+After=reserved.socket
+StartLimitIntervalSec=0
 
 [Service]
-ExecStart=%h/.local/share/backlog/env/bin/backlogd
+Type=simple
+ExecStart="%h/.local/share/backlog/venv/bin/python" -m backlog.daemon
+#Environment=RESERVED_SOCKET=/var/run/reserved.sock
+#Environment=PATH=...
 Restart=on-failure
 RestartSec=5
 KillMode=mixed
@@ -949,17 +1152,33 @@ TimeoutStopSec=30
 WantedBy=default.target
 ```
 
-`KillMode=mixed` sends `SIGTERM` to the daemon only, then `SIGKILL` to the
-whole cgroup after the timeout, which matches our shutdown sequence.
-`Restart=on-failure` restarts after the exit 1 we use for a `reserved`
-restart.
+`Wants=reserved.socket`, not `Requires=reserved.service`: the per-user
+reserved is socket-activated and its service may legitimately be inactive.
+`StartLimitIntervalSec=0` matters because `backlogd` exits 1 every time
+`reserved` goes away; with systemd's default rate limit, a `reserved` that
+takes longer than five retries to come back would leave `backlogd` parked in
+the failed state. `KillMode=mixed` sends `SIGTERM` to the daemon only, then
+`SIGKILL` to the whole cgroup after the timeout, which matches our shutdown
+sequence (7.7) with `--kill-grace` 10 and room to spare.
 
-**launchd agent** (`~/Library/LaunchAgents/com.backlog.backlogd.plist`):
-`KeepAlive` with `SuccessfulExit false`, `ThrottleInterval 5`,
-`ExitTimeOut 30`, `ProgramArguments` pointing at the venv's `backlogd`, and
-`EnvironmentVariables` carrying `RESERVED_SOCKET` if the operator set one.
-Note in INSTALL that launchd kills only the daemon, so the daemon's own
-shutdown handling is what cleans up children on macOS.
+**launchd agent**: `deploy/launchd/render_agent.py --venv DIR [--socket PATH] [--env K=V ...]`
+prints the plist to stdout with `ProgramArguments` of the venv's python and
+`-m backlog.daemon`, `RunAtLoad`, `KeepAlive {SuccessfulExit: false}`,
+`ThrottleInterval 5`, `ExitTimeOut 30`, stdout and stderr to
+`~/Library/Logs/backlogd.log`, and `EnvironmentVariables` carrying
+`RESERVED_SOCKET` and any `--env`. Rendering rather than shipping a static
+plist is what reserved does, and for the same reason: absolute paths and XML
+escaping for home directories with spaces or `&`. launchd signals only the
+daemon, so the daemon's own shutdown is what cleans up children on macOS.
+
+`tests/test_deploy.py` checks the renderer's output (paths, escaping, the
+`KeepAlive` shape, `plutil -lint` where available) and that both units carry
+the lines above that are easy to lose in an edit. `tests/test_paths.py`
+covers data-dir and socket discovery order, the private permission modes,
+and the schema migration from version 1. `tests/test_protocol.py` covers the
+wire format round trip, `peer_uid` on a socketpair, the server's dispatch
+(uid injection, a client that tries to pass `uid=`, unknown methods, bad
+lines) and the client against a real `Listener`.
 
 ## 11. Tests
 
@@ -996,7 +1215,10 @@ counter width; `nothing pending` exits 0; the detach message names the type.
 and illegal), identical submissions produce distinct rows, prefix resolution,
 the claim query's rowcount check, `type create --replace` cascading priority.
 
-**`test_cli.py`**: drive `cli.main(argv)` with captured stdout; the
+**`test_cli.py`**: drive `cli.main(argv)` with captured stdout against a real
+`server.Listener` on a socket in `tmp_path` (the `served` fixture), so every
+CLI test crosses the wire and the submitter uid asserted on is the one the
+kernel reported; the
 pre-split rule for `type create`; the `--` form of `task create`;
 `--async` prints exactly one UUID; `--dry-run` writes nothing; chunking
 remainder submits nothing; submitting the same glob twice yields twice the
@@ -1006,28 +1228,46 @@ newest first, counts, and a cleared submission gone; `cancel` on pending
 versus in_progress; `logs` before and after a run; `type create -n 3 -N 2`
 rejected.
 
-**`test_daemon.py`**: the loop with a fake reservation context manager and
-fake `Popen` injected through a small `Backend` protocol
-(`reserve(label, constraints) -> ContextManager`, `check_sentinel()`).
-Scenarios: refused reservation sleeps and retries the same head; daemon-gone
-exits 1; sentinel expiry exits 1; batch assembly stops at a cwd or priority
-change; claim rowcount mismatch kills and retries; cancel of a batch member
-returns the rest to pending; startup sweep; shutdown marks tasks failure;
-126 and 127 on spawn errors; a resubmitted task produces a second log file;
-a failed batch of three resubmitted without `--batch` runs as three single
-launches and with `--batch` as one; a solo task is never swept into another
-head's batch.
+**`test_machine.py`**: the functional core alone. Each test builds a
+`Machine`, a `View` of hand-made `Task` rows, feeds one or more events to
+`update`, and asserts on the returned state and commands. No database, no
+process, no `reserved`, no fake of any of them. Scenarios: empty queue;
+batch assembly up to `max_args` and in fill mode; `Launched` then `Claimed`
+moves to the next head; `Refused` waits for a tick, and a child exit clears
+it; `SpawnFailed` fails the batch and moves on; missing type and ARG_MAX
+produce `FailPending(126)`; exit status 0, 7 and -15 map to success,
+failure, and failure-by-signal; a cancelled member is cancelled while its
+mates return to pending; a member cleared under us is skipped; an unknown
+pid is ignored; an exit that arrives before the claim result is recorded at
+the claim; `ClaimFailed` kills the child and moves on, or sends nothing if it
+already exited; TERM then KILL after the grace; cancel targets only batches
+containing the row; stop with nothing running exits 0; stop terminates,
+escalates, and exits when drained; stop is idempotent; `ReservedGone` and
+`SentinelExpired` are fatal and exit 1 once drained; a `Launched` after a
+stop is claimed then terminated.
 
-**`test_integration.py`**, marked `slow`: start a real `reserved` on a
-temporary socket with the cpu-only example config, start `backlogd` as a
-subprocess against a temporary database, create a type `type=cpu,ram=64 -- sh -c 'echo {}; exit {}'`
-and tasks `0 1 0`, wait for the queue to drain, assert two successes and
-one failure with `exit=1`, assert each log's first line is the command and
-that `reserve-status` shows only the `backlogd` sentinel once the queue is
-idle, then
-`SIGTERM` the daemon and assert it exits 0 with no `in_progress` rows. A
-second test kills `reserved` mid-run and asserts `backlogd` exits 1 and the
-next start's sweep marks the task failed.
+**`test_integration.py`**: the shell and everything stateful, against a
+real `reserved` (cpu-only config, 256 MiB, started in `tmp_path` with a
+relative socket path) and a real `backlogd` subprocess with `--poll 0.1
+--kill-grace 0.5 -t`, driven through the real CLI. There is no fake
+reservation layer anywhere in the tests: the previous `FakeBackend` was a
+snapshot of a subset of `reserved`'s behaviour and would keep passing while
+the real integration broke. Scenarios: queue drains and `reserve-status`
+shows only the sentinel; a batch shares one log and `resubmit` isolates the
+poisoned input with a second log per task; capacity wait (two 128 MiB tasks
+run, the third waits, then all succeed); batching by cwd and priority
+observed through `-t` output; spawn failures 127 and 126; a cwd removed
+before launch fails 126; a type deleted under a pending task fails 126 with
+a note; cancel of a running batch records SIGTERM on the member and returns
+the mate to pending; a TERM-ignoring child is SIGKILLed after the grace;
+cancelling a pending task never runs it; SIGTERM to the daemon kills
+children, records failure with signal 15, exits 0 with no `in_progress`
+rows and nothing in `reserve-status`; killing `reserved` makes `backlogd`
+exit 1 with `reserved restarted`, and the next start's sweep marks a faked
+orphan failed with a note in its log; a second daemon on the same database
+refuses the lock; `--venv` sets `VIRTUAL_ENV` and `PATH` for the child. The
+suite takes about twenty seconds and runs by default; the `slow` marker is
+for deselecting it.
 
 ## 12. Milestones
 
@@ -1043,8 +1283,8 @@ Each milestone is mergeable on its own and ends with its tests green.
    it. `task create --dry-run`. Tests: script.
 3. **Daemon, single task.** `daemon.py` and `runner.py` with one task per
    invocation: lock, sentinel, sweep, loop, reservation, popen, logs, exit
-   codes, 126 and 127, reap, shutdown. `task logs`. Tests: daemon with the
-   fake backend, first integration test.
+   codes, 126 and 127, reap, shutdown. `task logs`. Tests: `machine.update`
+   on synthesized events, first integration tests.
 4. **Watching.** `watch.py`, `task watch` by submission and by type,
    synchronous `task create`, `Ctrl-C` detach, exit codes,
    `submission list`. Tests: watch.

@@ -1,74 +1,11 @@
-import contextlib
 import os
-import subprocess
 import threading
 
 import pytest
 
 from backlog import db as dbmod
+from backlog import server, store
 from backlog.model import Type, now
-
-
-class FakeRefused(Exception):
-    pass
-
-
-class FakeGone(Exception):
-    pass
-
-
-class FakeExpired(Exception):
-    pass
-
-
-class _Lease:
-    def __init__(self, backend, label):
-        self.backend = backend
-        self.label = label
-
-    def popen(self, args, *, env, **kwargs):
-        p = subprocess.Popen(args, env=env, **kwargs)
-        self.backend.launched.append((self.label, list(args)))
-        return p
-
-
-class _Sentinel:
-    def __init__(self, backend):
-        self.backend = backend
-
-    def check(self):
-        if self.backend.expired:
-            raise FakeExpired("daemon restarted")
-
-
-class FakeBackend:
-    """Stands in for the reserved SDK. `refuse` is how many reserve calls to
-    refuse before granting; `gone` makes every reserve fatal."""
-
-    Refused = FakeRefused
-    Gone = FakeGone
-    Expired = FakeExpired
-
-    def __init__(self):
-        self.launched: list[tuple[str, list[str]]] = []
-        self.refuse = 0
-        self.gone = False
-        self.expired = False
-        self.reserve_calls = 0
-
-    @contextlib.contextmanager
-    def reserve(self, label, requirements):
-        self.reserve_calls += 1
-        if self.gone:
-            raise FakeGone("socket missing")
-        if self.refuse > 0:
-            self.refuse -= 1
-            raise FakeRefused("no device fits")
-        yield _Lease(self, label)
-
-    @contextlib.contextmanager
-    def sentinel(self):
-        yield _Sentinel(self)
 
 
 @pytest.fixture
@@ -101,8 +38,20 @@ def make_type(name="t", script=("echo", "{}"), arity=1, max_args=None, fill=Fals
 
 
 @pytest.fixture
-def backend():
-    return FakeBackend()
+def served(conn, dbpath, tmp_path, monkeypatch):
+    """A real backlogd socket server (no scheduler) for CLI tests. The socket
+    path is relative because AF_UNIX paths are short and tmp_path is not."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("BACKLOG_SOCKET", "b.sock")
+    local = store.LocalStore(conn, dbpath)
+    listener = server.Listener(server.Server(local), "b.sock")
+    stop = threading.Event()
+    thread = threading.Thread(target=server.serve, args=(listener, stop), daemon=True)
+    thread.start()
+    yield local
+    stop.set()
+    thread.join(timeout=5)
+    listener.close()
 
 
 @pytest.fixture

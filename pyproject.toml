@@ -28,4 +28,4 @@ include = ["backlog*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["slow: needs a real reserved daemon"]
+markers = ["slow: starts a real reserved and backlogd"]
