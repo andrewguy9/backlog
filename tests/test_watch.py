@@ -34,7 +34,7 @@ def test_submission_watch(conn):
     t = make_type()
     db.put_type(conn, t, False)
     sid = db.create_submission(conn, t, "/a", [["a"], ["b"], ["c"]], uid=ME)
-    a, b, c = db.tasks(conn, BySubmission(sid))
+    a, b, c = db.tasks(conn, BySubmission(sid), uid=ME)
     finish(conn, a, State.SUCCESS, 0)
     out = io.StringIO()
     steps = Steps([lambda: finish(conn, b, State.FAILURE, 3), lambda: finish(conn, c, State.CANCELLED, None, 15)])
@@ -51,7 +51,7 @@ def test_counter_width_and_exit_cap(conn):
     t = make_type()
     db.put_type(conn, t, False)
     sid = db.create_submission(conn, t, "/a", [[str(i)] for i in range(300)], uid=ME)
-    for x in db.tasks(conn, BySubmission(sid)):
+    for x in db.tasks(conn, BySubmission(sid), uid=ME):
         finish(conn, x, State.FAILURE, 1)
     out = io.StringIO()
     rc = watch.run(LocalStore(conn, ""), BySubmission(sid), out, sleep=Steps([]))
@@ -78,16 +78,16 @@ def test_type_watch_grows_and_skips_history(conn):
     t = make_type()
     db.put_type(conn, t, False)
     old = db.create_submission(conn, t, "/a", [["old"]], uid=ME)
-    (o,) = db.tasks(conn, BySubmission(old))
+    (o,) = db.tasks(conn, BySubmission(old), uid=ME)
     finish(conn, o, State.SUCCESS, 0)
     s1 = db.create_submission(conn, t, "/a", [["a"]], uid=ME)
-    (a,) = db.tasks(conn, BySubmission(s1))
+    (a,) = db.tasks(conn, BySubmission(s1), uid=ME)
     out, err = io.StringIO(), io.StringIO()
     holder = {}
 
     def add_more():
         sid = db.create_submission(conn, t, "/a", [[str(i)] for i in range(9)], uid=ME)
-        holder["new"] = db.tasks(conn, BySubmission(sid))
+        holder["new"] = db.tasks(conn, BySubmission(sid), uid=ME)
         finish(conn, a, State.SUCCESS, 0)
 
     def finish_rest():

@@ -6,6 +6,8 @@ import pytest
 from backlog import cli, db
 from backlog.model import ByType, State
 
+UID = os.getuid()  # whose rows these tests create and read
+
 
 def run(*argv, stdin=None):
     out, err = io.StringIO(), io.StringIO()
@@ -91,14 +93,14 @@ def test_same_glob_twice_is_two_submissions(t, served):
     me = pwd.getpwuid(os.getuid()).pw_name
     assert all(l.split()[2] == me for l in run("submission", "list")[1].splitlines())
     # the name came from the daemon's peer credentials, not from anything the CLI sent
-    assert all(s.uid == os.getuid() for s in (db.get_submission(served.conn, r["id"]) for r in served.list_submissions()))
+    assert all(s.uid == os.getuid() for s in (db.get_submission(served.conn, r["id"], uid=UID) for r in served.list_submissions()))
     assert run("submission", "list", "nope")[0] == 1
 
 
 def test_cancel_resubmit_clear(t, dbpath):
     run("task", "create", "--async", "t", "a", "b")
     conn = db.open_db(dbpath)
-    a, b = db.tasks(conn, ByType("t"))
+    a, b = db.tasks(conn, ByType("t"), uid=UID)
     db.try_claim(conn, [a], 1, "/l")
     rc, out, _ = run("task", "cancel", "t")
     assert f"{a.id[:8]}  a  cancel requested" in out and f"{b.id[:8]}  b  cancelled" in out
@@ -113,7 +115,7 @@ def test_cancel_resubmit_clear(t, dbpath):
     assert rc == 1 and "no task matches 'zzzz'" in err and f"{b.id[:8]}  b  cancelled" in out
     rc, out, _ = run("task", "clear", "--cancelled", "t")
     assert out.strip().startswith(b.id[:8])
-    assert len(db.tasks(conn, ByType("t"))) == 1
+    assert len(db.tasks(conn, ByType("t"), uid=UID)) == 1
     conn.close()
 
 
@@ -122,7 +124,7 @@ def test_logs(t, dbpath):
 
     run("task", "create", "--async", "t", "a")
     conn = db.open_db(dbpath)
-    (a,) = db.tasks(conn, ByType("t"))
+    (a,) = db.tasks(conn, ByType("t"), uid=UID)
     rc, _, err = run("task", "logs", a.id[:8])
     assert rc == 1 and "no log yet" in err
     p1 = paths.log_path(dbpath, a.id, 11)
@@ -131,7 +133,7 @@ def test_logs(t, dbpath):
     db.finish(conn, [(a, State.FAILURE, 1, None)])
     rc, out, _ = run("task", "logs", a.id[:8])
     assert out == "first run\n"
-    db.resubmit(conn, ByType("t"), None, False)
+    db.resubmit(conn, ByType("t"), None, False, uid=UID)
     p2 = paths.log_path(dbpath, a.id, 12)
     open(p2, "w").write("second run\n")
     os.utime(p1, (1, 1))

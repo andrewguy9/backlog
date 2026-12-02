@@ -100,7 +100,7 @@ class Shell:
 
     def view(self) -> View:
         head = db.head(self.conn)
-        head_type = db.get_type(self.conn, head.type) if head else None
+        head_type = db.head_type(self.conn, head) if head else None
         limit = mates_limit(head, head_type)
         mates = tuple(db.batch_mates(self.conn, head, None if limit < 0 else limit)) if limit else ()
         rowids = [t.rowid for r in self.state.running.values() for t in r.tasks]

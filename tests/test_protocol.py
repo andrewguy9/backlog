@@ -11,6 +11,8 @@ from backlog import client, db, policy, protocol, server, store
 from backlog.model import BySubmission, ByType, State, Task, Type
 from tests.conftest import make_type
 
+UID = os.getuid()  # whose rows these tests create and read
+
 
 def test_roundtrip_model_objects():
     t = make_type()
@@ -41,7 +43,7 @@ def test_server_injects_uid_and_ignores_anything_the_client_says(conn, dbpath):
     resp = protocol.loads(srv.handle(protocol.request(1, "create_submission", [make_type(), "/", [["a"]]], {"uid": 0}), uid=4242))
     assert "error" in resp and "uid" in resp["error"]["message"]
     resp = protocol.loads(srv.handle(protocol.request(2, "create_submission", [make_type(), "/", [["a"]]], {}), uid=4242))
-    sub = db.get_submission(conn, resp["result"])
+    sub = db.get_submission(conn, resp["result"], uid=4242)
     assert sub.uid == 4242 and sub.user == policy.username(4242)
 
 
@@ -65,7 +67,7 @@ def test_client_against_listener(served, conn):
             c.require_type("nope")
         sid = c.create_submission(make_type(), "/", [["a"], ["b"]])
         assert [t.args for t in c.tasks(BySubmission(sid))] == [["a"], ["b"]]
-        assert db.get_submission(conn, sid).uid == os.getuid()
+        assert db.get_submission(conn, sid, uid=UID).uid == os.getuid()
         cancelled, requested = c.cancel(ByType("t"), None)
         assert len(cancelled) == 2 and requested == []
     finally:

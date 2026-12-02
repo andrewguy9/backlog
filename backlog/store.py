@@ -59,21 +59,21 @@ class LocalStore:
         return LocalStore(self.conn, self.dbpath, uid)
 
     # -- scoped delegations
-    def get_type(self, name): return db.get_type(self.conn, name, self.uid)
-    def require_type(self, name): return db.require_type(self.conn, name, self.uid)
-    def list_types(self): return db.list_types(self.conn, self.uid)
-    def get_submission(self, sid): return db.get_submission(self.conn, sid, self.uid)
-    def resolve_id(self, table, prefix): return db.resolve_id(self.conn, table, prefix, self.uid)
-    def resolve_selector(self, selector): return db.resolve_selector(self.conn, selector, self.uid)
-    def tasks(self, selector, states=None): return db.tasks(self.conn, selector, states, self.uid)
-    def get_task(self, task_id): return db.get_task(self.conn, task_id, self.uid)
-    def finished_tasks(self, ids): return db.finished_tasks(self.conn, ids, self.uid)
-    def active_task_ids(self, type_name): return db.active_task_ids(self.conn, type_name, self.uid)
-    def task_ids(self, selector): return db.task_ids(self.conn, selector, self.uid)
-    def resubmit_rows(self, victims, batch): return db.resubmit_rows(self.conn, victims, batch, self.uid)
-    def resubmit(self, selector, states, batch): return db.resubmit(self.conn, selector, states, batch, self.uid)
-    def cancel_rows(self, victims): return db.cancel_rows(self.conn, victims, self.uid)
-    def cancel(self, selector, states): return db.cancel(self.conn, selector, states, self.uid)
+    def get_type(self, name): return db.get_type(self.conn, name, uid=self.uid)
+    def require_type(self, name): return db.require_type(self.conn, name, uid=self.uid)
+    def list_types(self): return db.list_types(self.conn, uid=self.uid)
+    def get_submission(self, sid): return db.get_submission(self.conn, sid, uid=self.uid)
+    def resolve_id(self, table, prefix): return db.resolve_id(self.conn, table, prefix, uid=self.uid)
+    def resolve_selector(self, selector): return db.resolve_selector(self.conn, selector, uid=self.uid)
+    def tasks(self, selector, states=None): return db.tasks(self.conn, selector, states, uid=self.uid)
+    def get_task(self, task_id): return db.get_task(self.conn, task_id, uid=self.uid)
+    def finished_tasks(self, ids): return db.finished_tasks(self.conn, ids, uid=self.uid)
+    def active_task_ids(self, type_name): return db.active_task_ids(self.conn, type_name, uid=self.uid)
+    def task_ids(self, selector): return db.task_ids(self.conn, selector, uid=self.uid)
+    def resubmit_rows(self, victims, batch): return db.resubmit_rows(self.conn, victims, batch, uid=self.uid)
+    def resubmit(self, selector, states, batch): return db.resubmit(self.conn, selector, states, batch, uid=self.uid)
+    def cancel_rows(self, victims): return db.cancel_rows(self.conn, victims, uid=self.uid)
+    def cancel(self, selector, states): return db.cancel(self.conn, selector, states, uid=self.uid)
 
     # -- the ones that stamp the owner or touch files
     def put_type(self, t, replace):
@@ -83,10 +83,10 @@ class LocalStore:
         return db.create_submission(self.conn, t, cwd, tasks, uid=self.uid, user=policy.username(self.uid))
 
     def list_submissions(self, type_name=None):
-        return [dict(r) for r in db.list_submissions(self.conn, type_name, self.uid)]
+        return [dict(r) for r in db.list_submissions(self.conn, type_name, uid=self.uid)]
 
     def clear(self, selector, states):
-        victims = db.clear(self.conn, selector, states, self.uid)
+        victims = db.clear(self.conn, selector, states, uid=self.uid)
         candidates: set[str] = set()
         for t in victims:
             if t.log:
@@ -100,7 +100,7 @@ class LocalStore:
         return victims
 
     def read_logs(self, task_id, all):
-        t = db.get_task(self.conn, task_id, self.uid)
+        t = db.get_task(self.conn, task_id, uid=self.uid)
         if t is None:
             raise db.DbError(f"no task {task_id}")
         files = sorted(glob.glob(paths.log_path(self.dbpath, t.id, "*")), key=os.path.getmtime) if all else []
