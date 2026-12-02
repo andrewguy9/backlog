@@ -11,11 +11,10 @@ from __future__ import annotations
 
 import glob
 import os
-import pwd
 from collections.abc import Iterable
 from typing import Protocol
 
-from backlog import db, paths
+from backlog import db, paths, policy
 from backlog.model import Selector, State, Submission, Task, Type
 
 
@@ -43,13 +42,6 @@ class Store(Protocol):
 
 
 METHODS = frozenset(n for n in Store.__dict__ if not n.startswith("_"))
-
-
-def username(uid: int) -> str:
-    try:
-        return pwd.getpwuid(uid).pw_name
-    except KeyError:
-        return str(uid)
 
 
 class LocalStore:
@@ -83,7 +75,7 @@ class LocalStore:
 
     # -- the ones that know who is asking or touch files
     def create_submission(self, t, cwd, tasks):
-        return db.create_submission(self.conn, t, cwd, tasks, uid=self.uid, user=username(self.uid))
+        return db.create_submission(self.conn, t, cwd, tasks, uid=self.uid, user=policy.username(self.uid))
 
     def list_submissions(self, type_name=None):
         return [dict(r) for r in db.list_submissions(self.conn, type_name)]

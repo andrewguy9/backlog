@@ -6,7 +6,7 @@ import threading
 
 import pytest
 
-from backlog import client, db, protocol, server, store
+from backlog import client, db, policy, protocol, server, store
 from backlog.model import BySubmission, ByType, State, Task, Type
 from tests.conftest import make_type
 
@@ -41,7 +41,7 @@ def test_server_injects_uid_and_ignores_anything_the_client_says(conn, dbpath):
     assert "error" in resp and "uid" in resp["error"]["message"]
     resp = protocol.loads(srv.handle(protocol.request(2, "create_submission", [make_type(), "/", [["a"]]], {}), uid=4242))
     sub = db.get_submission(conn, resp["result"])
-    assert sub.uid == 4242 and sub.user == store.username(4242)
+    assert sub.uid == 4242 and sub.user == policy.username(4242)
 
 
 def test_server_rejects_unknown_methods_and_bad_lines(conn, dbpath):
