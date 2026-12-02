@@ -13,18 +13,19 @@ find and revisit.
 `subprocess.Popen(process_group=...)` and `datetime.UTC`, which arrived in 3.11.
 The checked-in `env/` is Python 3.14.
 
-**Only the standard library plus two packages:**
+**Only the standard library plus three packages:**
 
 | Package     | Why                                                        |
 |-------------|------------------------------------------------------------|
 | `docopt-ng` | Argument parsing for both commands. `reserved` already depends on `docopt-ng>=0.9,<1`, and it is the maintained fork. |
 | `reserved`  | Installed from `git+https://github.com/andrewguy9/Reserved.git`. Provides `reserved.sdk`. |
+| `parsemonad` | Installed from `git+https://github.com/andrewguy9/parsemonad.git`. Parser combinators for the script grammar (section 6). Pure Python, no dependencies, 3.10+. |
 
-**Fix needed now:** `requirements.txt` lists `docopt`, which installs the
-unmaintained 0.6.2 as `docopt.py`, next to the `docopt/` package that
-`reserved` pulls in through `docopt-ng`. Python picks the package directory,
-so it happens to work, but the two fight over the same module name on
-upgrade. Change the line to `docopt-ng` and uninstall `docopt` from the venv.
+`requirements.txt` lists exactly these three. It used to say `docopt`, which
+installs the unmaintained 0.6.2 as `docopt.py` next to the `docopt/` package
+that `reserved` pulls in through `docopt-ng`; the two fight over one module
+name on upgrade. The line now reads `docopt-ng` and `docopt` is uninstalled
+from `env/`.
 
 **SDK surface we rely on**, verified against the installed `reserved` 0.1.0:
 
@@ -71,7 +72,7 @@ backlog/
     db.py             schema, connection factory, every SQL statement
     model.py          State enum, Type and Task dataclasses, transitions
     constraints.py    adapter over reserved's parse_device_spec
-    script.py         placeholder parsing, arity, substitution, ARG_MAX trimming
+    script.py         script grammar (parsemonad), arity, hydration, ARG_MAX trimming
     inputs.py         task create input: argv, stdin, -a, --null, --colsep, chunking
     watch.py          submission watcher: progress lines, summary, exit code
     env.py            venv environment, PR_SET_PDEATHSIG preexec
@@ -101,7 +102,7 @@ backlog  = "backlog.cli:main"
 backlogd = "backlog.daemon:main"
 ```
 
-The CLI never imports `reserved`. Only `daemon.py` and `runner.py` do, so
+Only `script.py` imports `parsemonad`. The CLI never imports `reserved`. Only `daemon.py` and `runner.py` do, so
 `backlog task status` works on a machine where `reserved` is not running.
 
 ## 3. Paths
@@ -279,100 +280,170 @@ parses again at every launch, so a type outlives changes to the constraint
 class, and if the parser is renamed or moved into `reserved.sdk` the adapter
 is the only file that changes.
 
-## 6. Scripts and placeholders (`script.py`)
+## 6. Scripts, arguments and parameters (`script.py`)
 
-The placeholder language is GNU parallel's, with parallel's meanings. Users
+The parameter language is GNU parallel's, with parallel's meanings. Users
 already know it, and it covers the derived-output-name case (`out/{/.}.txt`)
-that a bare positional scheme does not.
+that a bare positional scheme does not. The README calls these
+"placeholders", parallel's user-facing word; the code uses the terms below.
 
-### 6.1 Grammar
+### 6.1 Terminology and types
 
-A script is `list[str]`. A placeholder is `{` *selector* *modifier* `}`:
+| Term | Type | Meaning |
+|------|------|---------|
+| script | `Script = list[Argument]` | the argv template after `--` on `type create` |
+| argument | `Argument = list[Text \| Parameter]` | one argv element, parsed into parts |
+| text | `Text(s: str)` | literal characters |
+| parameter | `Parameter(number: int \| None, rule: RewriteRule)` | `{}`, `{2/.}` and friends |
+| rewrite rule | `RewriteRule` enum with `apply(path) -> str` | what to do to the input before splicing it in |
+| hydrate | `hydrate(script, batch) -> list[str]` | apply the rules to a batch's inputs; the result is the subprocess argv |
 
-| Part      | Values | Meaning |
-|-----------|--------|---------|
-| selector  | empty, or an integer `1`..`99` | empty: the argument(s) of the invocation; `N`: the task's N-th argument |
-| modifier  | empty, `.`, `/`, `//`, `/.`  | none; strip extension; basename; dirname; basename without extension |
+A parameter is `{`, an optional number, an optional rewrite rule, `}`:
 
-So the full set is `{}`, `{.}`, `{/}`, `{//}`, `{/.}`, `{N}`, `{N.}`, `{N/}`,
-`{N//}`, `{N/.}`. Anything else in braces is literal, so `{}` is the only
-sequence a user cannot write literally in a script; parallel's `-I` for
-renaming it is out of scope for v1 and the help text says so.
+| Rule | Spelling | `apply` |
+|------|----------|---------|
+| `NO_CHANGE` | | identity |
+| `REMOVE_EXT` | `.` | drop the last extension of the basename: `dir/a.tar.gz` -> `dir/a.tar`; `dir/a` unchanged; a leading dot (`.bashrc`) is not an extension |
+| `BASENAME_ONLY` | `/` | `os.path.basename` |
+| `DIRNAME_ONLY` | `//` | `os.path.dirname`, or `.` when there is none |
+| `BASENAME_REMOVE_EXT` | `/.` | basename, then drop the extension |
 
-Modifier semantics follow parallel exactly:
+The number is `[1-9][0-9]*` with no upper bound, as in parallel. `number`
+is `None` for the `{}` forms, which mean "the argument(s) of the invocation",
+and `N` for the positional forms, which mean "the task's N-th argument".
 
-- `.` removes the last extension of the basename: `dir/a.tar.gz` becomes
-  `dir/a.tar`; `dir/a` is unchanged; a leading dot (`.bashrc`) is not an
-  extension.
-- `/` is `os.path.basename`.
-- `//` is `os.path.dirname`, or `.` when there is no directory part.
-- `/.` is basename then strip extension.
+Anything in braces that is not exactly a parameter is literal text:
+`{x}`, `{0}`, `{01}`, `{ }`, `{..}`, `a{b` and `awk '{print $1}'` all parse
+as `Text`. The leftmost `{` that begins a valid parameter wins, so `{{}}` is
+`Text("{")`, `Parameter(None, NO_CHANGE)`, `Text("}")`. There is no escape
+for a literal `{}`; parallel's `-I` is out of scope for v1 and the help text
+says so. Parsing an argument never fails.
 
-A placeholder may appear anywhere inside an element, any number of times,
-subject to the batching rule in 6.3.
+### 6.2 Grammar, on parsemonad
 
-### 6.2 Arity
+The grammar is written with `parsemonad` combinators rather than regex
+scanning, so the result is a typed structure the rest of the module can
+pattern-match on, and so the grammar has one definition that reads like the
+table above.
 
 ```python
-def inferred_arity(script: list[str]) -> int
-def resolve_arity(script: list[str], declared: int | None) -> int
+_rule       = either(literal("//") -> DIRNAME_ONLY, literal("/.") -> BASENAME_REMOVE_EXT,
+                     literal("/")  -> BASENAME_ONLY, literal(".") -> REMOVE_EXT)
+_opt_rule   = optional(_rule, lambda: NO_CHANGE)
+_number     = adapt(int, regex(r"[1-9][0-9]*"))
+_opt_number = optional(_number, lambda: None)
+_parameter  = attempt(adapt(Parameter, chain(literal("{"), _opt_number, _opt_rule, literal("}"))))
+_text       = adapt(Text, regex(r"[^{]+|\{"))
+_argument   = chain(zero_or_more(either(_parameter, _text)), eof)
 ```
 
-`inferred_arity` is the highest `N` in any `{N...}`, or 1 if the script uses
-only `{}` forms or no placeholders at all (a placeholder-free script still
-gets one argument per task and ignores it, as parallel does).
+Longest spellings come first in `_rule` so `//` and `/.` are not eaten by
+`/`. Adjacent `Text` parts are merged after the parse.
 
-`resolve_arity` returns `declared` (`-N`) when given, else the inferred
-value. `-N` below the inferred arity is an error, since a positional would
-have nothing to refer to. `-N` exists for workers whose arguments come in
-groups but whose script only uses `{}`: `upscale.py (<src> <dst>)...` is
-`-N 2 -n 20 -- python upscale.py {}`, and `{}` lays the batch out flat as
-`src1 dst1 src2 dst2 ...`.
+**`attempt` is the one piece parsemonad does not supply.** Its `either`
+follows Parsec: a branch that consumed input before failing is a committed
+error, not a reason to try the next alternative. So `chain(literal("{"),
+...)` on `{x}` consumes the `{`, fails on `x`, and `either` never reaches
+`_text`. `attempt(p)` runs `p` and, on failure, reports a generic error at
+the branch's own start position with no cause chain, which makes
+`made_progress` false and lets `either` move on. The cause must be dropped,
+not wrapped, because `made_progress` reads the deepest frame of `.cause`.
+Losing the inner trace costs nothing here: the argument grammar is total, so
+no parse error ever reaches a user. It lives in `script.py` for now; see
+section 13 on moving it into `parsemonad`.
 
-### 6.3 Batching rules
+A 27-case table in `test_script.py` fixes the grammar: the ten parameter
+forms, text around and between parameters, the empty argument, every
+"braces but not a parameter" case above, and the three leftmost-wins cases.
 
-`tasks_per_invocation(type)` is `max_args // arity` or unbounded with `-m`
-(section 4.1). Validation at type create:
+### 6.3 Two passes
+
+`parsemonad` parses lists as readily as strings, so the module is two
+parsers, not a parser and a pile of checks.
+
+**Pass one, per argument**: `parse_argument(str) -> Argument` is the
+grammar above; `parse_script(argv) -> Script` maps it over the list. This
+runs once at `type create`, and again in the daemon at every launch from the
+stored argv, so a type outlives changes to the module.
+
+**Pass two, over the script**: a parser whose alphabet is arguments,
+using `matches(pred)` over the `list[Argument]` store, that refines a
+`Script` into one of two shapes:
+
+- `SingleScript(arity)`: one task per invocation. Every positional
+  parameter has `number <= arity`. Any mix of text and parameters within an
+  argument is allowed.
+- `BatchScript`: several tasks per invocation. The language is
+  `text* standalone (text | standalone)* eof`, where `standalone` is an
+  argument consisting of exactly one `{}`-form parameter. That rule encodes
+  all of 6.4's batching constraints at once: no positional parameters, no
+  `pre-{}`, and at least one `{}`.
+
+Pass two's failures carry an offset that is an argument index, so the error
+can underline the offending argument in the shlex-joined script. parsemonad's
+`format_error` draws carets for string sources only; a few lines of ours do
+it for argv. `hydrate` is then defined per refined type and has no runtime
+asserts: an embedded `{}` with a batch cannot reach `BatchScript`, and `{3}`
+cannot reach a `SingleScript` built for arity 2. The current prototype
+realises pass one in full and pass two as predicates (`validate`) over the
+parsed parts with asserts in `hydrate`; converting it to the refined types is
+mechanical.
+
+### 6.4 Arity and batching rules
+
+```python
+def inferred_arity(script: Script) -> int
+def resolve_arity(script: Script, declared: int | None) -> int
+def tasks_per_invocation(arity, max_args, fill) -> int | None
+```
+
+`inferred_arity` is the highest `number` in any parameter, or 1 if the script
+uses only `{}` forms or no parameters at all (a parameter-free script still
+gets one argument per task and ignores it, as parallel does). `resolve_arity`
+returns `declared` (`-N`) when given, else the inferred value. `-N` below the
+inferred arity is an error, since a positional would have nothing to refer
+to. `-N` exists for workers whose arguments come in groups but whose script
+only uses `{}`: `upscale.py (<src> <dst>)...` is `-N 2 -n 20 -- python
+upscale.py {}`, and `{}` lays the batch out flat as `src1 dst1 src2 dst2 ...`.
+
+`tasks_per_invocation` is `max_args // arity`, or `None` (unbounded) with
+`-m`. Validation at type create:
 
 - `-n` not a multiple of the arity: error.
 - `-n` and `-m` together: error.
-- Batching (`tasks_per_invocation > 1` or `-m`) with any `{N...}`
-  placeholder: error. There is no single task for `{1}` to name. (parallel's
-  `-X` context replace would allow it; see section 13.)
-- Batching with a `{}`-form placeholder embedded in a longer element, such
-  as `pre-{}`: error. It expands to several arguments and cannot be spliced
-  into text. Standalone `{}`, `{.}`, `{/}`, `{//}`, `{/.}` are fine and
-  expand to one argument per input with the modifier applied to each.
-- Batching with no `{}` at all: error, the extra tasks would be dropped
-  silently.
+- Batching (`tasks_per_invocation > 1` or `-m`) requires the script to parse
+  as a `BatchScript` (6.3). The three ways to fail, each with its own
+  message: a positional parameter (there is no single task for `{1}` to
+  name; parallel's `-X` would allow it, see section 13); a `{}` embedded in
+  text such as `pre-{}` (it expands to several arguments and cannot be
+  spliced into text); no `{}` at all (the extra tasks would be dropped
+  silently).
 
-### 6.4 Substitution
+### 6.5 Hydration
 
 ```python
-def render(script: list[str], batch: list[list[str]]) -> list[str]
+def hydrate(script: Script, batch: list[list[str]]) -> list[str]
 ```
 
 `batch` is the argument lists of the tasks in the invocation, head first.
-Let `flat` be their concatenation. For each script element:
+Let `flat` be their concatenation. For each argument of the script:
 
-- If the element is exactly a `{}`-form placeholder, emit one argument per
-  item of `flat`, with the modifier applied.
-- Otherwise replace every placeholder occurrence inside the element: `{N...}`
-  with `batch[0][N-1]` modified, and `{}`-forms with `flat[0]` modified
-  (the batching rules guarantee `len(flat) == 1` here).
+- A standalone `{}`-form parameter emits one string per item of `flat`,
+  with the rule applied to each.
+- Otherwise the argument's parts are concatenated: `Text` as is, `{N...}`
+  as `rule.apply(batch[0][N-1])`, and a `{}`-form as `rule.apply(flat[0])`
+  (a `SingleScript`, so `len(flat) == 1`).
 
-`render` is pure and total once validation has passed; a `{3}` with a
-two-argument task cannot reach it, and a runtime assertion covers a
-hand-edited database.
+`hydrate` is pure and total on a refined script.
 
-### 6.5 ARG_MAX trimming
+### 6.6 ARG_MAX trimming
 
 ```python
-def fit_batch(script, batch_args, limit=os.sysconf("SC_ARG_MAX")) -> int
+def fit_batch(script, batch_args, env=os.environ, limit=os.sysconf("SC_ARG_MAX")) -> int
 ```
 
 Returns how many tasks of `batch_args` fit. It computes the byte length of
-the rendered argv plus environment the way the kernel counts it (sum of
+the hydrated argv plus environment the way the kernel counts it (sum of
 `len(arg) + 1`, plus env, plus pointer overhead) and drops tasks from the end
 until it fits with a 20 KiB safety margin. With `-m` this is what sets the
 batch size; with `-n` it only ever shrinks it. It always keeps the head task;
@@ -506,7 +577,7 @@ class Running:
 
 There is no reservation field. `runner.launch(type, batch, trace) -> Running`:
 
-1. `argv = script.render(type.script, [t.args for t in batch])`.
+1. `argv = script.hydrate(type.script, [t.args for t in batch])`.
 2. `base_env = env.for_venv(os.environ, type.venv) if type.venv else dict(os.environ)`.
 3. `with Reservation(f"backlog:{batch[0].id}", *constraints.parse(type.requirements)) as r:`
    - Open the log at a provisional name `<head id>.pending.log` and write
@@ -685,8 +756,8 @@ back to `-a` or stdin when it is empty.
 **`type create`**
 
 1. `constraints.parse(requirements)` to validate.
-2. `script.resolve_arity(tail, args["-N"])` and the batching validation in
-   6.2 and 6.3.
+2. `script.parse_script(tail)`, `script.resolve_arity(...)` and the batching validation in
+   6.3 and 6.4.
 3. `--venv`: `os.path.abspath`; require `<dir>/bin/python` to exist.
 4. `-n`: integer >= 1 and a multiple of the arity; default the arity. `-m`
    sets `fill = 1` and `max_args = NULL`.
@@ -711,7 +782,7 @@ back to `-a` or stdin when it is empty.
 4. `cwd = os.getcwd()`.
 5. `--dry-run`: print each task as `<args>` and, below them, the command
    line each invocation would run if the tasks were batched consecutively
-   (`render` on successive chunks of `tasks_per_invocation`), then exit 0
+   (`hydrate` on successive chunks of `tasks_per_invocation`), then exit 0
    without touching the database. The daemon's real batching depends on
    queue state, and the output says so in a trailing note.
 6. One transaction: insert a `submissions` row, then every task with a fresh
@@ -876,13 +947,14 @@ one-element list of whatever `parse_device_spec` returned; a bad string
 raises `ValueError` with the parser's message and nothing is printed to
 stderr. No test asserts anything about the grammar itself.
 
-**`test_script.py`**: every placeholder form and modifier against
-parallel's documented examples (`dir/a.tar.gz` for `{.}`, `.bashrc` is not
-an extension, `{//}` of a bare name is `.`); inferred arity for each grammar
-case; `-N` above, equal to, and below the inferred value; each batching
-rule in 6.3 as a rejection case; `render` with arity 2 and `{}` producing a
-flat pair list; `render` with an embedded `{/.}` on a single task; `render`
-with standalone `{.}` on a batch of three; `fit_batch` with a tiny limit.
+**`test_script.py`**: the 27-case argument table from 6.2; every rewrite
+rule against parallel's documented examples (`dir/a.tar.gz` for `{.}`,
+`.bashrc` is not an extension, `{//}` of a bare name is `.`); inferred arity
+for each grammar case; `-N` above, equal to, and below the inferred value;
+each batching rule in 6.4 as a rejection case with its message; `hydrate`
+with arity 2 and `{}` producing a flat pair list; `hydrate` with an embedded
+`{/.}` on a single task; `hydrate` with standalone `{/}` on a batch of
+three; `fit_batch` with a tiny limit and with an oversized head task.
 
 **`test_inputs.py`**: argv, stdin lines, `--null`, `-a`, `--colsep` with
 tab and with a regex, wrong column count names the line, remainder error,
@@ -938,8 +1010,8 @@ Each milestone is mergeable on its own and ends with its tests green.
    `constraints.py`, `format.py`. `backlog type create`, `type list`,
    `type show`, `task create --async` (command-line args only),
    `task status`. Tests: constraints, db, cli basics.
-2. **Script engine.** `script.py` complete: grammar, modifiers, arity,
-   batching rules, `render`, `fit_batch`. `type create` validates against
+2. **Script engine.** `script.py` complete: grammar, rewrite rules, arity,
+   pass two, `hydrate`, `fit_batch`. `type create` validates against
    it. `task create --dry-run`. Tests: script.
 3. **Daemon, single task.** `daemon.py` and `runner.py` with one task per
    invocation: lock, sentinel, sweep, loop, reservation, popen, logs, exit
@@ -982,8 +1054,12 @@ relevant milestone.
 4. **Context replace (`-X`).** parallel's `-X` repeats an argument that
    contains a placeholder once per input, so a batched pairs worker could
    take `--in {1} --out {2}` per item instead of a flat list. The batching
-   rules in 6.3 forbid `{N}` under batching precisely because `-X` is not
+   rules in 6.4 forbid `{N}` under batching precisely because `-X` is not
    there yet. Add it if a real worker needs it; the grammar does not change.
 5. **Watcher exit code overlap** (8.4). `task create` exits 1 both for "one
    task failed" and for "refused before submitting". If that bites, give the
    pre-submit errors a code above 254.
+6. **`attempt` in parsemonad or in backlog?** Section 6.2 needs Parsec's
+   `try`. It is five lines in `script.py` today. If `parsemonad` grows an
+   `attempt` combinator, delete ours and import it; the grammar does not
+   change.
