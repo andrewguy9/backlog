@@ -12,9 +12,10 @@ import os
 import select
 import socket
 import stat
+from collections.abc import Callable
 from typing import Any
 
-from backlog import protocol, store
+from backlog import policy, protocol, store
 
 
 class Server:
@@ -36,18 +37,30 @@ class Server:
 
 
 class Listener:
-    """Non-blocking accept/read/respond, driven by an external select loop."""
+    """Non-blocking accept/read/respond, driven by an external select loop.
 
-    def __init__(self, server: Server, path: str, mode: int = 0o600) -> None:
+    The socket is the daemon's alone: created `0600`, and every accepted
+    connection is checked against `policy.admits` with the uid the kernel
+    reports before a byte of it is read. `log` hears about refusals."""
+
+    MODE = 0o600
+
+    def __init__(self, server: Server, path: str, log: Callable[[str], None] = lambda msg: None) -> None:
         self.server = server
         self.path = path
+        self.log = log
+        self.uid = policy.daemon_uid()
         if os.path.lexists(path):
             if not stat.S_ISSOCK(os.lstat(path).st_mode):
                 raise OSError(f"{path} exists and is not a socket")
             os.unlink(path)  # ours: the lock guarantees no other backlogd is alive
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.bind(path)
-        os.chmod(path, mode)
+        old = os.umask(0o777 & ~self.MODE)  # never wider than MODE, not even between bind and chmod
+        try:
+            self.sock.bind(path)
+        finally:
+            os.umask(old)
+        os.chmod(path, self.MODE)
         self.sock.listen(64)
         self.sock.setblocking(False)
         self.clients: dict[int, tuple[socket.socket, bytearray, int]] = {}  # fd -> (sock, inbuf, uid)
@@ -72,9 +85,9 @@ class Listener:
         except OSError:
             c.close()
             return
-        # Single-user policy: accept only callers with our execution UID.
-        if uid != os.geteuid():
+        if not policy.admits(uid, self.uid):
             c.close()
+            self.log(f"refused a connection from uid {uid} ({policy.username(uid)}); this backlogd serves uid {self.uid} only")
             return
         c.setblocking(False)
         self.clients[c.fileno()] = (c, bytearray(), uid)

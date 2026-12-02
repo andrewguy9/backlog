@@ -198,7 +198,7 @@ class Shell:
         with runner.sentinel(self.socket_path) as sentinel:
             wake = self._install_signals()
             if self.listen:
-                self.listener = server.Listener(server.Server(store.LocalStore(self.conn, self.dbpath)), self.listen)
+                self.listener = server.Listener(server.Server(store.LocalStore(self.conn, self.dbpath)), self.listen, log=self.log)
             try:
                 while True:
                     for ev in self.events(sentinel):

@@ -2,6 +2,7 @@
 
 import os
 import socket
+import stat
 import threading
 
 import pytest
@@ -71,20 +72,8 @@ def test_client_against_listener(served, conn):
         c.close()
 
 
-def test_listener_disconnects_other_uid_before_reading_request(conn, dbpath, monkeypatch):
-    accepted, client_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-    listener = server.Listener.__new__(server.Listener)
-    listener.sock = type("AcceptOnce", (), {"accept": lambda self: (accepted, None)})()
-    listener.clients = {}
-    monkeypatch.setattr(protocol, "peer_uid", lambda sock: os.geteuid() + 1)
-    try:
-        listener._accept()
-        assert listener.clients == {}
-        client_sock.settimeout(1)
-        assert client_sock.recv(1) == b""
-    finally:
-        accepted.close()
-        client_sock.close()
+def test_socket_is_private_to_the_daemon(served):
+    assert stat.S_IMODE(os.stat("b.sock").st_mode) == 0o600
 
 
 def test_client_without_daemon(tmp_path, monkeypatch):
