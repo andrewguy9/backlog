@@ -21,7 +21,7 @@ from backlog.model import (
     now,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS meta (
     value TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS types (
-    name         TEXT PRIMARY KEY,
+    name         TEXT    NOT NULL,
     requirements TEXT    NOT NULL,
     script       TEXT    NOT NULL,
     arity        INTEGER NOT NULL,
@@ -38,11 +38,12 @@ CREATE TABLE IF NOT EXISTS types (
     fill         INTEGER NOT NULL DEFAULT 0,
     venv         TEXT,
     uid          INTEGER NOT NULL DEFAULT -1,
-    created_at   TEXT    NOT NULL
+    created_at   TEXT    NOT NULL,
+    PRIMARY KEY (uid, name)
 );
 CREATE TABLE IF NOT EXISTS submissions (
     id           TEXT PRIMARY KEY,
-    type         TEXT NOT NULL REFERENCES types(name),
+    type         TEXT NOT NULL,
     cwd          TEXT NOT NULL,
     uid          INTEGER NOT NULL DEFAULT -1,
     user         TEXT NOT NULL DEFAULT '',
@@ -52,7 +53,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     rowid            INTEGER PRIMARY KEY AUTOINCREMENT,
     id               TEXT    NOT NULL UNIQUE,
     submission       TEXT    NOT NULL REFERENCES submissions(id),
-    type             TEXT    NOT NULL REFERENCES types(name),
+    type             TEXT    NOT NULL,
     args             TEXT    NOT NULL,
     cwd              TEXT    NOT NULL,
     state            TEXT    NOT NULL,
@@ -104,20 +105,59 @@ MIGRATIONS: dict[int, list[str]] = {
 }
 
 
+def _migrate_type_names(conn: sqlite3.Connection) -> None:
+    """Version 3 -> 4: types are named within a uid, not the whole database.
+
+    Rebuild the child tables as well: their old name-only foreign keys cannot
+    reference a (uid, name) key. Type ownership is checked when submitting
+    and launching. Retain the task -> submission foreign key and all rowids.
+    The caller disables foreign keys for this transaction, then checks them.
+    """
+    columns = {
+        "types": "name, requirements, script, arity, priority, max_args, fill, venv, uid, created_at",
+        "submissions": "id, type, cwd, uid, user, created_at",
+        "tasks": ("rowid, id, submission, type, args, cwd, state, priority, exit_code, signal, pid, log, "
+                  "cancel_requested, solo, uid, submitted_at, started_at, finished_at"),
+    }
+    for table, names in columns.items():
+        ddl = next(stmt for stmt in SCHEMA.split(";") if f"CREATE TABLE IF NOT EXISTS {table} (" in stmt)
+        conn.execute(ddl.replace(f"CREATE TABLE IF NOT EXISTS {table} (", f"CREATE TABLE {table}_v4 ("))
+        conn.execute(f"INSERT INTO {table}_v4 ({names}) SELECT {names} FROM {table}")
+    for table in ("tasks", "submissions", "types"):
+        conn.execute(f"DROP TABLE {table}")
+    for table in ("types", "submissions", "tasks"):
+        conn.execute(f"ALTER TABLE {table}_v4 RENAME TO {table}")
+    conn.execute("CREATE INDEX tasks_queue ON tasks (state, priority DESC, rowid ASC)")
+    conn.execute("CREATE INDEX tasks_submission ON tasks (submission)")
+
+
 def init(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)  # executescript manages its own transaction
-    with write(conn):
-        row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-        version = int(row["value"]) if row else SCHEMA_VERSION
-        if version > SCHEMA_VERSION:
-            raise SchemaTooNew(f"database schema {version} is newer than this backlog ({SCHEMA_VERSION})")
-        while version < SCHEMA_VERSION:
-            for stmt in MIGRATIONS[version]:
-                conn.execute(stmt)
-            version += 1
-        conn.execute(
-            "INSERT OR REPLACE INTO meta VALUES ('schema_version', :version)", {"version": str(SCHEMA_VERSION)}
-        )
+    row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+    version = int(row["value"]) if row else SCHEMA_VERSION
+    if version > SCHEMA_VERSION:
+        raise SchemaTooNew(f"database schema {version} is newer than this backlog ({SCHEMA_VERSION})")
+    # SQLite cannot rebuild a referenced table while FK checks are enabled.
+    # PRAGMA foreign_keys must change outside the write transaction.
+    migrating = version < SCHEMA_VERSION
+    if migrating:
+        conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        with write(conn):
+            while version < SCHEMA_VERSION:
+                if version == 3:
+                    _migrate_type_names(conn)
+                else:
+                    for stmt in MIGRATIONS[version]:
+                        conn.execute(stmt)
+                version += 1
+            if migrating and conn.execute("PRAGMA foreign_key_check").fetchone():
+                raise DbError("database has broken foreign key references after migration")
+            conn.execute(
+                "INSERT OR REPLACE INTO meta VALUES ('schema_version', :version)", {"version": str(SCHEMA_VERSION)}
+            )
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
 
 
 def open_db(path: str) -> sqlite3.Connection:
@@ -177,13 +217,10 @@ def list_types(conn, *, uid: int) -> list[Type]:
 
 
 def put_type(conn, t: Type, replace: bool, *, uid: int) -> bool:
-    """Insert or, with replace, update. Returns True if an existing type was replaced.
-    A name another owner holds is refused outright."""
+    """Insert or replace a type belonging to uid, independent of other users."""
     with write(conn):
-        row = conn.execute("SELECT uid FROM types WHERE name = :name", {"name": t.name}).fetchone()
+        row = conn.execute("SELECT 1 FROM types WHERE name = :name AND uid = :uid", {"name": t.name, "uid": uid}).fetchone()
         exists = row is not None
-        if exists and row["uid"] != uid:
-            raise DbError(f"type {t.name!r} belongs to another user")
         if exists and not replace:
             raise DbError(f"type {t.name!r} exists; use --replace")
         conn.execute(

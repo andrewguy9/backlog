@@ -87,42 +87,39 @@ def test_head_batch_and_claim(conn):
 def test_batch_mates_share_an_owner_even_across_submissions(conn):
     t = make_type("t", max_args=4)
     db.put_type(conn, t, False, uid=101)
+    db.put_type(conn, t, False, uid=202)
     db.create_submission(conn, t, "/a", [["head"]], uid=101)
-    other = db.create_submission(conn, t, "/a", [["other"]], uid=101)
-    conn.execute("UPDATE submissions SET uid=202 WHERE id=:id", {"id": other})
-    conn.execute("UPDATE tasks SET uid=202 WHERE submission=:id", {"id": other})
+    db.create_submission(conn, t, "/a", [["other"]], uid=202)
     db.create_submission(conn, t, "/a", [["same"]], uid=101)
     head = db.head(conn, uid=101)
     assert head.uid == 101
     assert [task.args for task in db.batch_mates(conn, head, None, uid=101)] == [["same"]]
 
 
-def test_types_have_owners_and_a_name_is_not_shared_between_them(conn):
+def test_type_names_are_unique_per_uid_and_replacement_is_scoped(conn):
     assert db.put_type(conn, make_type("t", uid=101), False, uid=101) is False
     assert db.get_type(conn, "t", uid=101).uid == 101
     assert db.get_type(conn, "t", uid=202) is None
     assert db.list_types(conn, uid=202) == [] and [x.name for x in db.list_types(conn, uid=101)] == ["t"]
-    with pytest.raises(db.DbError, match="another user"):
-        db.put_type(conn, make_type("t", uid=202), replace=True, uid=202)
-    with pytest.raises(db.DbError, match="no type"):
-        db.require_type(conn, "t", uid=202)
+    assert db.put_type(conn, make_type("t", uid=202, priority=2), False, uid=202) is False
+    assert db.get_type(conn, "t", uid=202).priority == 2
+    with pytest.raises(db.DbError, match="exists"):
+        db.put_type(conn, make_type("t", uid=101), replace=False, uid=101)
     # the owner's own replace still cascades priority, but only to the owner's pending rows
     db.create_submission(conn, make_type("t", uid=101), "/a", [["mine"]], uid=101)
-    other = db.create_submission(conn, make_type("t", uid=101), "/a", [["theirs"]], uid=101)
-    conn.execute("UPDATE submissions SET uid=202 WHERE id=:id", {"id": other})
-    conn.execute("UPDATE tasks SET uid=202 WHERE submission=:id", {"id": other})
+    db.create_submission(conn, make_type("t", uid=202), "/a", [["theirs"]], uid=202)
     db.put_type(conn, make_type("t", uid=101, priority=7), replace=True, uid=101)
     assert [x.priority for x in db.tasks(conn, ByType("t"), uid=101)] == [7]
-    assert [x.priority for x in db.tasks(conn, ByType("t"), uid=202)] == [0]
+    assert [x.priority for x in db.tasks(conn, ByType("t"), uid=202)] == [2]
+    assert db.get_type(conn, "t", uid=202).priority == 2
 
 
 def test_scoped_queries_see_and_touch_only_the_owners_rows(conn):
     t = make_type("t", uid=101)
     db.put_type(conn, t, False, uid=101)
+    db.put_type(conn, t, False, uid=202)
     mine = db.create_submission(conn, t, "/a", [["m1"], ["m2"]], uid=101)
-    theirs = db.create_submission(conn, t, "/a", [["t1"]], uid=101)
-    conn.execute("UPDATE submissions SET uid=202 WHERE id=:id", {"id": theirs})
-    conn.execute("UPDATE tasks SET uid=202 WHERE submission=:id", {"id": theirs})
+    theirs = db.create_submission(conn, t, "/a", [["t1"]], uid=202)
     assert [x.args for x in db.tasks(conn, ByType("t"), uid=101)] == [["m1"], ["m2"]]
     assert db.tasks(conn, BySubmission(theirs), uid=101) == []
     assert db.get_submission(conn, theirs, uid=101) is None

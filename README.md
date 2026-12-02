@@ -596,6 +596,9 @@ task referencing a missing or foreign type fails with exit 126. Other
 policies may follow; none are implemented. See
 [INSTALL.md](INSTALL.md).
 
+Type names are unique within a user: two users may each have a type called
+`transcribe` in the same database, with independent scripts and priority.
+
 Tasks are recorded in a local sqlite file and move through a state machine:
 
 ```

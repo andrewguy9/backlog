@@ -156,10 +156,10 @@ PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
-);                                 -- holds schema_version = 3
+);                                 -- holds schema_version = 4
 
 CREATE TABLE IF NOT EXISTS types (
-    name         TEXT PRIMARY KEY,
+    name         TEXT    NOT NULL,
     requirements TEXT    NOT NULL,  -- raw DSL string, re-parsed by the daemon
     script       TEXT    NOT NULL,  -- JSON array of strings
     arity        INTEGER NOT NULL,  -- -N, or derived from the script
@@ -168,12 +168,13 @@ CREATE TABLE IF NOT EXISTS types (
     fill         INTEGER NOT NULL DEFAULT 0,  -- 1: -m, as many as fit ARG_MAX
     venv         TEXT,              -- absolute path or NULL
     uid          INTEGER NOT NULL DEFAULT -1,  -- the owner, from the socket's peer credentials (8.0)
-    created_at   TEXT    NOT NULL   -- ISO 8601 UTC
+    created_at   TEXT    NOT NULL,  -- ISO 8601 UTC
+    PRIMARY KEY (uid, name)
 );
 
 CREATE TABLE IF NOT EXISTS submissions (
     id           TEXT PRIMARY KEY,   -- uuid4; the handle task create prints with --async
-    type         TEXT NOT NULL REFERENCES types(name),
+    type         TEXT NOT NULL,
     cwd          TEXT NOT NULL,
     uid          INTEGER NOT NULL DEFAULT -1,  -- the submitter, from the socket's peer credentials (8.0)
     user         TEXT NOT NULL DEFAULT '',     -- that uid's name at submission time, resolved by the daemon
@@ -181,10 +182,10 @@ CREATE TABLE IF NOT EXISTS submissions (
 );
 
 CREATE TABLE IF NOT EXISTS tasks (
-    rowid            INTEGER PRIMARY KEY,          -- internal only
+    rowid            INTEGER PRIMARY KEY AUTOINCREMENT, -- internal only
     id               TEXT    NOT NULL UNIQUE,      -- uuid4, hex with dashes; the only identity
     submission       TEXT    NOT NULL REFERENCES submissions(id),
-    type             TEXT    NOT NULL REFERENCES types(name),
+    type             TEXT    NOT NULL,
     args             TEXT    NOT NULL,             -- JSON array of strings
     cwd              TEXT    NOT NULL,             -- absolute
     state            TEXT    NOT NULL,             -- see model.State
@@ -234,6 +235,12 @@ Notes on the schema:
   queries (8.0) match on it without a join, and a row carries its owner
   wherever it goes. `-1` means no owner was recorded, which the policy treats
   as belonging to nobody.
+- **Type names belong to a uid.** `(uid, name)` is the key, so two accounts
+  may each define `transcribe`. A submission resolves its type under its
+  submitter's uid, and the scheduler resolves it under the daemon's uid.
+  The old name-only foreign keys are removed because they cannot reference a
+  composite key or preserve legacy rows whose owner was not recorded. The
+  task-to-submission foreign key remains.
 - **`rowid` is the tie-breaker** for submission order. It is monotonic within
   a database as long as we never delete the highest row and reuse it, which
   SQLite only does if `AUTOINCREMENT` is absent and the max row is deleted. Use
@@ -246,10 +253,13 @@ Notes on the schema:
 - **`exit_code` and `signal`** are separate columns. `Popen.returncode` is
   negative for a signal; the runner splits it into the two columns so status
   can print `signal=TERM` without decoding.
-- **Schema versioning:** `meta.schema_version`. Version 3 is current:
+- **Schema versioning:** `meta.schema_version`. Version 4 is current:
   version 2 added `uid` and `user` to submissions, version 3 added `uid` to
-  types and tasks. Older databases are migrated forward in process on open,
-  with `-1` for every owner column they lacked; a newer schema is refused.
+  types and tasks, and version 4 changed the type key to `(uid, name)`.
+  Version 4 rebuilds the referenced tables transactionally and copies named
+  columns to preserve IDs and owners across old physical column orders.
+  Older databases are migrated forward in process on open, with `-1` for
+  every owner column they lacked; a newer schema is refused.
 
 ### 4.2 Connection handling
 

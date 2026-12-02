@@ -6,6 +6,8 @@ import sqlite3
 import stat
 
 from backlog import db, paths
+from backlog.model import BySubmission
+from tests.conftest import make_type
 
 UID = os.getuid()  # whose rows these tests create and read
 
@@ -56,10 +58,21 @@ def test_ensure_dirs_leaves_existing_modes_alone(tmp_path):
     assert mode(root) == 0o755
 
 
+def _old_schema(version):
+    """Reconstruct the old name-only type key for migration fixtures."""
+    sql = db.SCHEMA.replace("name         TEXT    NOT NULL,", "name         TEXT PRIMARY KEY,")
+    sql = sql.replace("created_at   TEXT    NOT NULL,\n    PRIMARY KEY (uid, name)", "created_at   TEXT    NOT NULL")
+    sql = sql.replace("type         TEXT NOT NULL,", "type         TEXT NOT NULL REFERENCES types(name),")
+    sql = sql.replace("type             TEXT    NOT NULL,", "type             TEXT    NOT NULL REFERENCES types(name),")
+    if version == 1:
+        sql = re.sub(r"^\s+(uid|user)\s.*\n", "", sql, flags=re.M)
+    return sql
+
+
 def test_schema_v1_migrates_to_current(tmp_path):
     dbp = str(tmp_path / "old.db")
     c = sqlite3.connect(dbp)
-    v1 = re.sub(r"^\s+(uid|user)\s.*\n", "", db.SCHEMA, flags=re.M)  # no owner columns anywhere
+    v1 = _old_schema(1)
     assert "uid" not in v1 and "user" not in v1
     c.executescript(v1)
     c.execute("INSERT INTO meta VALUES ('schema_version', '1')")
@@ -79,4 +92,36 @@ def test_schema_v1_migrates_to_current(tmp_path):
     assert db.get_task(conn, "k", uid=UID) is None
     assert db.head(conn, uid=UID) is None
     assert conn.execute("SELECT uid FROM tasks WHERE id='k'").fetchone()[0] == -1
+    conn.close()
+
+
+def test_schema_v3_migrates_type_names_without_changing_jobs(tmp_path):
+    dbp = str(tmp_path / "old-v3.db")
+    c = sqlite3.connect(dbp)
+    c.executescript(_old_schema(3))
+    c.execute("INSERT INTO meta VALUES ('schema_version', '3')")
+    c.execute(
+        "INSERT INTO types (name, requirements, script, arity, priority, max_args, fill, venv, uid, created_at)"
+        " VALUES ('t', 'type=cpu', '[\"true\"]', 1, 2, 1, 0, NULL, 101, 'now')"
+    )
+    c.execute("INSERT INTO submissions (id, type, cwd, uid, user, created_at) VALUES ('s', 't', '/', 101, 'a', 'now')")
+    c.execute(
+        "INSERT INTO tasks (rowid, id, submission, type, args, cwd, state, priority, uid, submitted_at)"
+        " VALUES (42, 'k', 's', 't', '[\"a\"]', '/', 'pending', 2, 101, 'now')"
+    )
+    c.commit()
+    c.close()
+
+    conn = db.open_db(dbp)
+    assert db.get_type(conn, "t", uid=101).priority == 2
+    assert db.get_task(conn, "k", uid=101).rowid == 42
+    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert db.put_type(conn, make_type("t", priority=5), False, uid=202) is False
+    assert db.get_type(conn, "t", uid=101).priority == 2
+    assert db.get_type(conn, "t", uid=202).priority == 5
+    new_sid = db.create_submission(conn, make_type("t"), "/", [["b"]], uid=202)
+    assert db.tasks(conn, BySubmission(new_sid), uid=202)[0].rowid == 43
+    assert db.head(conn, uid=101).id == "k"
+    assert db.head(conn, uid=202).uid == 202
+    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
     conn.close()
