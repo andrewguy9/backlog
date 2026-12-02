@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "backlog"
+version = "0.1.0"
+description = "A small job queue in front of reserved, with GNU parallel's argument conventions."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{ name = "Andrew Thomson" }]
+dependencies = [
+    "docopt-ng>=0.9,<1",
+    "reserved @ git+https://github.com/andrewguy9/Reserved.git",
+    "parsemonad @ git+https://github.com/andrewguy9/parsemonad.git",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.scripts]
+backlog = "backlog.cli:main"
+backlogd = "backlog.daemon:main"
+
+[tool.setuptools.packages.find]
+include = ["backlog*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["slow: needs a real reserved daemon"]

@@ -743,9 +743,7 @@ Options:
     --batch             Let resubmitted tasks be batched again instead of running alone.
 ```
 
-`type list` and `type show` are not in the README. **Decision:** include
-them; without `type show` there is no way to see what script a type runs, and
-they are twenty lines. Add them to the README when they land.
+`type list` and `type show` are in the README's command reference.
 
 Pre-splitting rule in `main`: if `sys.argv[1:3] == ["type", "create"]`, find
 the first `--`; everything before goes to docopt and everything after is the
@@ -844,8 +842,8 @@ thousand cheap indexed reads, and it keeps the daemon ignorant of watchers.
 **`task status`**
 
 Query by type or by submission (`--submission=<id>` resolves a prefix
-against `submissions`), and optional state, ordered by `priority DESC, rowid ASC` for
-pending and by `submitted_at` otherwise. Print through `format.table`:
+against `submissions`), and optional state, ordered by `rowid` (submission
+order) so a listing reads the way the tasks were submitted. Print through `format.table`:
 short id, args joined by a space (shell-quoted if they contain whitespace),
 state (`pending (solo)` when `solo = 1`), then `exit=N` or `signal=NAME` for
 failures only. Exit code 0 even if
@@ -1076,10 +1074,10 @@ relevant milestone.
    the type. If you later want `task create --priority`, the column is
    already there and only the CLI changes. Leaving it out of v1.
 2. **The sentinel reservation** (7.6) assumes `reserved` accepts a
-   constraint with no RAM or compute. If it does not, the fallback is for
-   `backlogd` to keep its own copy of each task lease and `check()` those,
-   which is what an earlier draft of this plan did; it costs the crash
-   behaviour described in section 1.
+   constraint with no RAM or compute. **Confirmed** against reserved 0.1.0:
+   `Reservation("backlogd", DeviceConstraint("cpu"))` is granted as a
+   zero-size allocation and `check()` works on it. The fallback (keeping a
+   copy of each task lease) is no longer needed.
 3. **Log retention.** `task clear` deletes logs (8.2). If logs should
    outlive their rows, drop that rule and add a `backlog logs prune` later.
 4. **Context replace (`-X`).** parallel's `-X` repeats an argument that
