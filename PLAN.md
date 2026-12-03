@@ -876,8 +876,12 @@ client that connects and sends nothing costs one fd and no time.
 
 **The single-user policy** (`policy.py`) is the first and so far only
 access rule, written as pure functions so it is tested without a socket, a
-database or a process, and applied at three points:
+database or a process, and applied at four points:
 
+0. *Startup*, in `daemon.main`: `policy.startup_refusal(daemon_uid)` must
+   return nothing before any file is touched. Root is refused: every task
+   would run as root, and root passes every ownership check below, so the
+   rest of the policy would be decoration. Nothing in the design needs root.
 1. *Admission*, in `server.Listener._accept`: `policy.admits(peer_uid,
    daemon_uid)` is true only for the daemon's own uid. Anyone else is closed
    before a byte is read, and the daemon logs who it was. The socket is
@@ -898,7 +902,7 @@ database or a process, and applied at three points:
 `policy.daemon_uid()` is the one source of who the daemon is; the shell asks
 it once at startup and puts the answer on the `Machine`. Any later policy
 (several users on one queue, an administrator role) is a change to this
-module and the three call sites, and is deliberately not designed here.
+module and its call sites, and is deliberately not designed here.
 
 ### 8.1 docopt document
 

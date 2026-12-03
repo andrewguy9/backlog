@@ -29,6 +29,23 @@ def username(uid: int) -> str:
         return str(uid)
 
 
+def startup_refusal(daemon_uid: int) -> str | None:
+    """Why backlogd must not start as `daemon_uid`, or None if it may.
+
+    Every task runs with the daemon's identity, and in single-user mode the
+    daemon's own account is the only one that can submit. As root that would
+    mean one account's queue runs arbitrary scripts as root, with every file
+    and socket check above reduced to a formality because root passes them
+    all. Nothing in this design needs root, so refuse it rather than document
+    it away. The no-uid sentinel is refused for the same reason launch is.
+    """
+    if daemon_uid < 0:
+        return "daemon has no uid; refusing to start"
+    if daemon_uid == 0:
+        return "backlogd must not run as root: every task would run as root; start it as the account whose work it runs"
+    return None
+
+
 def admits(peer_uid: int, daemon_uid: int) -> bool:
     """May a connection the kernel attributes to `peer_uid` be served at all?
     Only the daemon's own user. Anyone else is hung up on before a request is read."""

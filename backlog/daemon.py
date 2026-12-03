@@ -282,6 +282,11 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError:
         print("backlogd: --poll and --kill-grace must be numbers", file=sys.stderr)
         return 2
+    uid = policy.daemon_uid()
+    refusal = policy.startup_refusal(uid)
+    if refusal:
+        print(f"backlogd: {refusal}", file=sys.stderr)
+        return 1
     dbpath = paths.db_path(args["--db"])
     listen = paths.socket_path(args["--listen"])
     try:
@@ -298,7 +303,7 @@ def main(argv: list[str] | None = None) -> int:
         conn = db.open_db(dbpath)
         try:
             shell = Shell(
-                conn, dbpath, uid=policy.daemon_uid(), listen=listen, socket_path=args["--socket"],
+                conn, dbpath, uid=uid, listen=listen, socket_path=args["--socket"],
                 trace=bool(args["-t"]), poll=poll, kill_grace=kill_grace,
             )
             shell.sweep()

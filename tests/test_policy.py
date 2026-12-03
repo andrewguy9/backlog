@@ -24,6 +24,12 @@ def test_username_resolves_or_falls_back_to_the_number():
     assert policy.username(unused) == str(unused)
 
 
+def test_startup_refused_as_root_or_without_a_uid():
+    assert policy.startup_refusal(1000) is None
+    assert "must not run as root" in policy.startup_refusal(0)
+    assert "no uid" in policy.startup_refusal(-1)
+
+
 def test_admits_only_the_daemons_own_uid():
     assert policy.admits(1000, 1000)
     assert not policy.admits(1001, 1000)

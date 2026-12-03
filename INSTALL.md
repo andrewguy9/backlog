@@ -19,8 +19,8 @@ cannot authenticate rows if another account can directly edit the SQLite
 file. At startup, `backlogd` rejects state files or directories that are
 symlinks, belong to another uid, or grant access to another account. It also
 requires the listening socket's directory to be private. The CLI checks the
-server's uid before sending a request. Do not run `backlogd` as root: its tasks
-inherit its privileges.
+server's uid before sending a request. `backlogd` refuses to start as root:
+its tasks inherit its privileges, and nothing here needs them.
 
 ## Prerequisites and source
 
