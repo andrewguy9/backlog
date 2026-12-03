@@ -887,7 +887,8 @@ database or a process, and applied at four points:
    before a byte is read, and the daemon logs who it was. The socket is
    `0600` as well, so in practice another user never gets that far.
    The CLI independently checks the server's kernel-reported uid before
-   sending its request.
+   sending its request: `policy.server_refusal(server_uid, client_uid)`,
+   the mirror of `admits`.
 2. *Scope*, in `store.LocalStore` and the daemon's database access: every
    request and every scheduler read or state transition carries the daemon's
    uid. Rows with another owner, or with none, are invisible to the caller
@@ -900,7 +901,10 @@ database or a process, and applied at four points:
    The shell never decides; it performs and logs.
 
 `policy.daemon_uid()` is the one source of who the daemon is; the shell asks
-it once at startup and puts the answer on the `Machine`. Any later policy
+it once at startup and puts the answer on the `Machine`, the `LocalStore`, and
+every `paths` check, which compare against a uid they are handed and never
+ask the operating system themselves. The CLI asks the same function for the
+uid its daemon must have. Any later policy
 (several users on one queue, an administrator role) is a change to this
 module and its call sites, and is deliberately not designed here.
 

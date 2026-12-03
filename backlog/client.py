@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import os
 import socket
 from typing import Any
 
-from backlog import db, protocol, store
+from backlog import db, policy, protocol, store
 from backlog.model import IllegalTransition
 
 _ERRORS = {"DbError": db.DbError, "SchemaTooNew": db.SchemaTooNew, "IllegalTransition": IllegalTransition}
@@ -37,9 +36,10 @@ class Client:
         except OSError as exc:
             self.sock.close()
             raise DaemonNotRunning(f"cannot identify backlogd at {path}: {exc}") from exc
-        if uid != os.geteuid():
+        refusal = policy.server_refusal(uid, policy.daemon_uid())
+        if refusal:
             self.sock.close()
-            raise DaemonNotRunning(f"backlogd at {path} is uid {uid}, expected uid {os.geteuid()}")
+            raise DaemonNotRunning(f"{refusal} (at {path})")
         self.rfile = self.sock.makefile("rb")
         self.rid = 0
 

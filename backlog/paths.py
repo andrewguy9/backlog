@@ -45,17 +45,17 @@ def socket_path(override: str | None = None) -> str:
     return os.path.join(os.path.abspath(data_dir()), "backlogd.sock")
 
 
-def require_private_dir(path: str) -> None:
-    """Create a private directory or reject one we cannot trust."""
+def require_private_dir(path: str, uid: int) -> None:
+    """Create a private directory for `uid` or reject one we cannot trust."""
     os.makedirs(path, mode=0o700, exist_ok=True)
     info = os.lstat(path)  # do not follow a directory symlink
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-        raise PermissionError(f"{path} must be a directory owned by uid {os.geteuid()} with mode 0700 (or stricter)")
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
+        raise PermissionError(f"{path} must be a directory owned by uid {uid} with mode 0700 (or stricter)")
     for parent in _ancestors(path):
         ancestor = os.stat(parent)
         # A writable parent can rename and replace a private child. A sticky
         # directory such as /tmp is safe when owned by root or this user.
-        if ancestor.st_mode & 0o022 and not (ancestor.st_mode & stat.S_ISVTX and ancestor.st_uid in (0, os.geteuid())):
+        if ancestor.st_mode & 0o022 and not (ancestor.st_mode & stat.S_ISVTX and ancestor.st_uid in (0, uid)):
             raise PermissionError(f"{path} has an unsafe writable parent: {parent}")
 
 
@@ -76,26 +76,29 @@ def _ancestors(path: str) -> set[str]:
     return out
 
 
-def require_private_file(path: str) -> None:
-    """Existing SQLite and lock files may not be shared or symlinks."""
+def require_private_file(path: str, uid: int) -> None:
+    """Existing SQLite and lock files may not be shared, symlinks or anyone else's."""
     if not os.path.lexists(path):
         return
     info = os.lstat(path)
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-        raise PermissionError(f"{path} must be a regular file owned by uid {os.geteuid()} with mode 0600 (or stricter)")
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
+        raise PermissionError(f"{path} must be a regular file owned by uid {uid} with mode 0600 (or stricter)")
 
 
-def ensure_dirs(db: str) -> None:
-    """Create private state, rejecting insecure existing files and directories."""
+def ensure_dirs(db: str, uid: int) -> None:
+    """Create `uid`'s private state, rejecting insecure existing files and directories.
+
+    `uid` is who the caller is, as `policy.daemon_uid()` reports it; this
+    module only compares, it never asks."""
     for d in (os.path.dirname(db), logs_dir(db)):
-        require_private_dir(d)
+        require_private_dir(d, uid)
     for path in (db, lock_path(db), db + "-wal", db + "-shm", db + "-journal"):
-        require_private_file(path)
+        require_private_file(path, uid)
     if not os.path.lexists(db):
         try:
             fd = os.open(db, os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
         except FileExistsError:
-            require_private_file(db)
+            require_private_file(db, uid)
         else:
             try:
                 os.fchmod(fd, 0o600)

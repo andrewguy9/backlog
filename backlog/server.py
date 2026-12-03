@@ -50,7 +50,7 @@ class Listener:
         self.path = path
         self.log = log
         self.uid = policy.daemon_uid()
-        paths.require_private_dir(os.path.dirname(os.path.abspath(path)))
+        paths.require_private_dir(os.path.dirname(os.path.abspath(path)), self.uid)
         if os.path.lexists(path):
             info = os.lstat(path)
             if not stat.S_ISSOCK(info.st_mode) or info.st_uid != self.uid:

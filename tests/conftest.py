@@ -20,7 +20,7 @@ def dbpath(home):
     from backlog import paths
 
     p = paths.db_path()
-    paths.ensure_dirs(p)
+    paths.ensure_dirs(p, os.getuid())
     return p
 
 

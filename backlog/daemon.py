@@ -257,10 +257,10 @@ def _killpg(pid: int, sig: int) -> None:
             pass
 
 
-def acquire_lock(path: str) -> int:
+def acquire_lock(path: str, uid: int) -> int:
     fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
-        paths.require_private_file(path)
+        paths.require_private_file(path, uid)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BaseException:
         os.close(fd)
@@ -290,9 +290,9 @@ def main(argv: list[str] | None = None) -> int:
     dbpath = paths.db_path(args["--db"])
     listen = paths.socket_path(args["--listen"])
     try:
-        paths.ensure_dirs(dbpath)
-        paths.require_private_dir(os.path.dirname(os.path.abspath(listen)))
-        lock_fd = acquire_lock(paths.lock_path(dbpath))
+        paths.ensure_dirs(dbpath, uid)
+        paths.require_private_dir(os.path.dirname(os.path.abspath(listen)), uid)
+        lock_fd = acquire_lock(paths.lock_path(dbpath), uid)
     except BlockingIOError:
         print(f"backlogd: another backlogd holds {paths.lock_path(dbpath)}", file=sys.stderr)
         return 1

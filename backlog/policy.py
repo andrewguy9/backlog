@@ -17,7 +17,12 @@ from backlog.model import Task, Type
 
 
 def daemon_uid() -> int:
-    """The identity backlogd runs as, and therefore runs tasks as."""
+    """The one identity in single-user mode: the uid this process runs as.
+
+    In backlogd it is who tasks run as and who may connect. In the CLI it is
+    who the daemon at the socket must turn out to be. Nothing else in the
+    code base asks the operating system who it is.
+    """
     return os.geteuid()
 
 
@@ -50,6 +55,17 @@ def admits(peer_uid: int, daemon_uid: int) -> bool:
     """May a connection the kernel attributes to `peer_uid` be served at all?
     Only the daemon's own user. Anyone else is hung up on before a request is read."""
     return peer_uid == daemon_uid
+
+
+def server_refusal(server_uid: int, client_uid: int) -> str | None:
+    """Why the CLI must not send a request to a daemon the kernel attributes
+    to `server_uid`, or None if it may. The mirror of `admits`: the daemon
+    hangs up on any other uid, and the CLI likewise refuses any other uid,
+    so a socket path pointed at a stranger's listener gets neither the
+    request nor a chance to answer it."""
+    if not admits(server_uid, client_uid):
+        return f"backlogd is uid {server_uid}, expected uid {client_uid}"
+    return None
 
 
 def launch_refusal(batch: Iterable[Task], t: Type, daemon_uid: int) -> str | None:

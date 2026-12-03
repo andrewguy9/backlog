@@ -37,6 +37,12 @@ def test_admits_only_the_daemons_own_uid():
     assert not policy.admits(-1, 1000)  # an unknown or legacy uid never passes
 
 
+def test_client_refuses_a_daemon_of_another_uid():
+    assert policy.server_refusal(1000, 1000) is None
+    assert "is uid 1001, expected uid 1000" in policy.server_refusal(1001, 1000)
+    assert "is uid 0" in policy.server_refusal(0, 1000)  # root's daemon is still not ours
+
+
 def test_launch_allowed_when_type_and_every_task_are_the_daemons():
     assert policy.launch_refusal((task(1000), task(1000, 2)), make_type(uid=1000), 1000) is None
 

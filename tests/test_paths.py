@@ -33,7 +33,7 @@ def mode(p):
 
 def test_private_install_is_0700(tmp_path):
     dbp = str(tmp_path / "home" / "backlog.db")
-    paths.ensure_dirs(dbp)
+    paths.ensure_dirs(dbp, os.getuid())
     assert mode(tmp_path / "home") == 0o700
     assert mode(tmp_path / "home" / "logs") == 0o700
     assert mode(dbp) == 0o600
@@ -43,7 +43,7 @@ def test_private_install_is_0700(tmp_path):
 
 def test_log_file_is_private_even_with_a_permissive_umask(tmp_path):
     dbp = str(tmp_path / "home" / "backlog.db")
-    paths.ensure_dirs(dbp)
+    paths.ensure_dirs(dbp, os.getuid())
     old = os.umask(0o022)
     try:
         log, path = runner.open_log(dbp, SimpleNamespace(id="task"), "pending", ["true"])
@@ -71,7 +71,7 @@ def test_ensure_dirs_rejects_public_directory_without_changing_it(tmp_path):
     root.mkdir()
     os.chmod(root, 0o755)
     with pytest.raises(PermissionError, match="mode 0700"):
-        paths.ensure_dirs(str(root / "backlog.db"))
+        paths.ensure_dirs(str(root / "backlog.db"), os.getuid())
     assert mode(root) == 0o755
 
 
@@ -83,7 +83,7 @@ def test_ensure_dirs_rejects_private_directory_under_writable_parent(tmp_path):
     private.mkdir(mode=0o700)
     os.chmod(private, 0o700)
     with pytest.raises(PermissionError, match="unsafe writable parent"):
-        paths.ensure_dirs(str(private / "backlog.db"))
+        paths.ensure_dirs(str(private / "backlog.db"), os.getuid())
 
 
 def test_ensure_dirs_rejects_symlink_component_under_writable_parent(tmp_path):
@@ -99,7 +99,7 @@ def test_ensure_dirs_rejects_symlink_component_under_writable_parent(tmp_path):
     os.chmod(shared, 0o777)
     (shared / "link").symlink_to(tmp_path / "real")
     with pytest.raises(PermissionError, match="unsafe writable parent"):
-        paths.ensure_dirs(str(shared / "link" / "state" / "backlog.db"))
+        paths.ensure_dirs(str(shared / "link" / "state" / "backlog.db"), os.getuid())
 
 
 @pytest.mark.parametrize("filename", ["backlog.db", "backlog.db.lock", "backlog.db-wal", "backlog.db-shm", "backlog.db-journal"])
@@ -111,7 +111,7 @@ def test_ensure_dirs_rejects_public_state_file(tmp_path, filename):
     path.touch(mode=0o666)
     os.chmod(path, 0o644)
     with pytest.raises(PermissionError, match="mode 0600"):
-        paths.ensure_dirs(str(root / "backlog.db"))
+        paths.ensure_dirs(str(root / "backlog.db"), os.getuid())
 
 
 def test_ensure_dirs_rejects_symlinks(tmp_path):
@@ -120,12 +120,12 @@ def test_ensure_dirs_rejects_symlinks(tmp_path):
     os.chmod(root, 0o700)
     (root / "backlog.db").symlink_to(tmp_path / "elsewhere")
     with pytest.raises(PermissionError, match="regular file"):
-        paths.ensure_dirs(str(root / "backlog.db"))
+        paths.ensure_dirs(str(root / "backlog.db"), os.getuid())
     (root / "backlog.db").unlink()
     (root / "logs").rmdir()
     (root / "logs").symlink_to(tmp_path)
     with pytest.raises(PermissionError, match="directory"):
-        paths.ensure_dirs(str(root / "backlog.db"))
+        paths.ensure_dirs(str(root / "backlog.db"), os.getuid())
 
 
 def _old_schema(version):
