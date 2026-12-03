@@ -15,7 +15,7 @@ import stat
 from collections.abc import Callable
 from typing import Any
 
-from backlog import policy, protocol, store
+from backlog import paths, policy, protocol, store
 
 
 class Server:
@@ -50,10 +50,21 @@ class Listener:
         self.path = path
         self.log = log
         self.uid = policy.daemon_uid()
+        paths.require_private_dir(os.path.dirname(os.path.abspath(path)))
         if os.path.lexists(path):
-            if not stat.S_ISSOCK(os.lstat(path).st_mode):
-                raise OSError(f"{path} exists and is not a socket")
-            os.unlink(path)  # ours: the lock guarantees no other backlogd is alive
+            info = os.lstat(path)
+            if not stat.S_ISSOCK(info.st_mode) or info.st_uid != self.uid:
+                raise OSError(f"{path} exists and is not this user's socket")
+            # A different database can use the same path, so its lock alone
+            # cannot prove this socket is stale.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                try:
+                    probe.connect(path)
+                except ConnectionRefusedError:
+                    pass
+                else:
+                    raise OSError(f"{path} already has a listening daemon")
+            os.unlink(path)
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         old = os.umask(0o777 & ~self.MODE)  # never wider than MODE, not even between bind and chmod
         try:

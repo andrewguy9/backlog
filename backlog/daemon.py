@@ -40,7 +40,7 @@ Options:
     -t                  Echo each command line to stderr as it starts.
     --db=<path>         SQLite database. Defaults to BACKLOG_DB or the data dir.
     --listen=<path>     Socket the `backlog` CLI connects to. Defaults to
-                        BACKLOG_SOCKET or the runtime dir (see INSTALL.md).
+                        BACKLOG_SOCKET or the private data dir (see INSTALL.md).
     --poll=<seconds>    Seconds between scheduler passes [default: 1].
     --socket=<path>     reserved socket; passed through to the SDK.
     --kill-grace=<seconds>
@@ -192,9 +192,9 @@ class Shell:
     def run(self) -> int:
         with runner.sentinel(self.socket_path) as sentinel:
             wake = self._install_signals()
-            if self.listen:
-                self.listener = server.Listener(server.Server(store.LocalStore(self.conn, self.dbpath, self.uid)), self.listen, log=self.log)
             try:
+                if self.listen:
+                    self.listener = server.Listener(server.Server(store.LocalStore(self.conn, self.dbpath, self.uid)), self.listen, log=self.log)
                 while True:
                     for ev in self.events(sentinel):
                         self.step(ev)
@@ -258,10 +258,11 @@ def _killpg(pid: int, sig: int) -> None:
 
 
 def acquire_lock(path: str) -> int:
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
+        paths.require_private_file(path)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+    except BaseException:
         os.close(fd)
         raise
     return fd
@@ -282,25 +283,36 @@ def main(argv: list[str] | None = None) -> int:
         print("backlogd: --poll and --kill-grace must be numbers", file=sys.stderr)
         return 2
     dbpath = paths.db_path(args["--db"])
-    paths.ensure_dirs(dbpath)
+    listen = paths.socket_path(args["--listen"])
     try:
+        paths.ensure_dirs(dbpath)
+        paths.require_private_dir(os.path.dirname(os.path.abspath(listen)))
         lock_fd = acquire_lock(paths.lock_path(dbpath))
     except BlockingIOError:
         print(f"backlogd: another backlogd holds {paths.lock_path(dbpath)}", file=sys.stderr)
         return 1
-    conn = db.open_db(dbpath)
-    shell = Shell(
-        conn, dbpath, uid=policy.daemon_uid(), listen=paths.socket_path(args["--listen"]), socket_path=args["--socket"],
-        trace=bool(args["-t"]), poll=poll, kill_grace=kill_grace,
-    )
-    shell.sweep()
-    try:
-        return shell.run()
-    except sdk.DaemonNotRunningError as exc:
-        print(f"backlogd: reserved unavailable: {exc}", file=sys.stderr)
+    except OSError as exc:
+        print(f"backlogd: {exc}", file=sys.stderr)
         return 1
+    try:
+        conn = db.open_db(dbpath)
+        try:
+            shell = Shell(
+                conn, dbpath, uid=policy.daemon_uid(), listen=listen, socket_path=args["--socket"],
+                trace=bool(args["-t"]), poll=poll, kill_grace=kill_grace,
+            )
+            shell.sweep()
+            try:
+                return shell.run()
+            except sdk.DaemonNotRunningError as exc:
+                print(f"backlogd: reserved unavailable: {exc}", file=sys.stderr)
+                return 1
+            except OSError as exc:
+                print(f"backlogd: {exc}", file=sys.stderr)
+                return 1
+        finally:
+            conn.close()
     finally:
-        conn.close()
         os.close(lock_fd)
 
 

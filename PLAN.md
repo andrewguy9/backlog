@@ -124,7 +124,7 @@ one environment variable.
 | database | `<data dir>/backlog.db`                   | `--db` on `backlogd`, or `BACKLOG_DB` |
 | lock     | `<database>.lock`                         | derived from the database path |
 | logs     | `<directory of database>/logs/<task id>.<pid>.log` | derived from the database path |
-| socket   | `$XDG_RUNTIME_DIR/backlogd.sock`, else `/tmp/backlogd-<uid>.sock` | `--listen` on `backlogd`, `--socket` on `backlog`, or `BACKLOG_SOCKET` |
+| socket   | `<data dir>/backlogd.sock` | `--listen` on `backlogd`, `--socket` on `backlog`, or `BACKLOG_SOCKET` |
 
 The database, lock and logs are the daemon's alone (8.0). The CLI knows only
 the socket.
@@ -140,10 +140,13 @@ would be a daemon nobody else could use. Anything else is explicit:
 `BACKLOG_HOME` or `BACKLOG_DB` for the data, `BACKLOG_SOCKET`, `--listen`
 or `--socket` for the socket.
 
-**Permissions** (`paths.ensure_dirs`, `server.Listener`): the data directory
-is created `0700`, the database `0600` and the socket `0600`, because only
-the daemon opens the first two and only its own user may connect to the
-third. Existing modes are never changed.
+**Permissions** (`paths.ensure_dirs`, `server.Listener`): state and socket
+directories must be owned by the daemon and private (`0700` or stricter).
+The database, lock and SQLite journal files must be regular files owned by
+the daemon with no group or other access (`0600` or stricter); symlinks and
+unsafe existing modes are rejected. The socket is created `0600`, and the
+CLI verifies the server's uid before sending a request. Existing modes are
+never silently changed.
 
 ## 4. Data model
 
@@ -517,7 +520,7 @@ Usage:
 Options:
     -t                  Echo each command line to stderr as it starts.
     --db=<path>         SQLite database [default: from BACKLOG_DB or the data dir].
-    --listen=<path>     Socket the `backlog` CLI connects to [default: BACKLOG_SOCKET or the runtime dir].
+    --listen=<path>     Socket the `backlog` CLI connects to [default: BACKLOG_SOCKET or the private data dir].
     --poll=<seconds>    Seconds between scheduler passes [default: 1].
     --socket=<path>     reserved socket; passed through to the SDK.
     --kill-grace=<seconds>
@@ -879,6 +882,8 @@ database or a process, and applied at three points:
    daemon_uid)` is true only for the daemon's own uid. Anyone else is closed
    before a byte is read, and the daemon logs who it was. The socket is
    `0600` as well, so in practice another user never gets that far.
+   The CLI independently checks the server's kernel-reported uid before
+   sending its request.
 2. *Scope*, in `store.LocalStore` and the daemon's database access: every
    request and every scheduler read or state transition carries the daemon's
    uid. Rows with another owner, or with none, are invisible to the caller
@@ -944,7 +949,7 @@ Usage:
 Append -- <script...> to `type create`.
 
 Options:
-    --socket=<path>     backlogd's socket [default: BACKLOG_SOCKET, then $XDG_RUNTIME_DIR/backlogd.sock].
+    --socket=<path>     backlogd's socket [default: BACKLOG_SOCKET, then <data dir>/backlogd.sock].
     --replace           Replace an existing type instead of failing.
     --priority=<p>      Integer priority, higher first [default: 0].
     -N <k>              Arguments per task. Defaults to the highest {N} in the script, or 1.

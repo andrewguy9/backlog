@@ -34,7 +34,7 @@ Append -- <script...> to `type create`.
 
 Options:
     --socket=<path>     backlogd's socket. Defaults to BACKLOG_SOCKET, then
-                        $XDG_RUNTIME_DIR/backlogd.sock (INSTALL.md).
+                        the private data directory/backlogd.sock (INSTALL.md).
     --replace           Replace an existing type instead of failing.
     --priority=<p>      Integer priority, higher first [default: 0].
     -N <k>              Arguments per task. Defaults to the highest {N} in the script, or 1.

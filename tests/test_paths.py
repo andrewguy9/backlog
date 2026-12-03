@@ -4,8 +4,11 @@ import os
 import re
 import sqlite3
 import stat
+from types import SimpleNamespace
 
-from backlog import db, paths
+import pytest
+
+from backlog import db, paths, runner
 from backlog.model import BySubmission
 from tests.conftest import make_type
 
@@ -38,24 +41,75 @@ def test_private_install_is_0700(tmp_path):
     assert mode(dbp) == 0o600
 
 
+def test_log_file_is_private_even_with_a_permissive_umask(tmp_path):
+    dbp = str(tmp_path / "home" / "backlog.db")
+    paths.ensure_dirs(dbp)
+    old = os.umask(0o022)
+    try:
+        log, path = runner.open_log(dbp, SimpleNamespace(id="task"), "pending", ["true"])
+        log.close()
+    finally:
+        os.umask(old)
+    assert mode(path) == 0o600
+
+
 def test_socket_discovery_order(tmp_path, monkeypatch):
     monkeypatch.delenv("BACKLOG_SOCKET", raising=False)
+    monkeypatch.setenv("BACKLOG_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
-    assert paths.socket_path() == str(tmp_path / "run" / "backlogd.sock")
+    assert paths.socket_path() == str(tmp_path / "home" / "backlogd.sock")
     monkeypatch.setenv("BACKLOG_SOCKET", "./b.sock")
     assert paths.socket_path() == "./b.sock"
     assert paths.socket_path("/x.sock") == "/x.sock"
     monkeypatch.delenv("BACKLOG_SOCKET")
     monkeypatch.delenv("XDG_RUNTIME_DIR")
-    assert paths.socket_path() == f"/tmp/backlogd-{os.getuid()}.sock"
+    assert paths.socket_path() == str(tmp_path / "home" / "backlogd.sock")
 
 
-def test_ensure_dirs_leaves_existing_modes_alone(tmp_path):
+def test_ensure_dirs_rejects_public_directory_without_changing_it(tmp_path):
     root = tmp_path / "odd"
     root.mkdir()
     os.chmod(root, 0o755)
-    paths.ensure_dirs(str(root / "backlog.db"))
+    with pytest.raises(PermissionError, match="mode 0700"):
+        paths.ensure_dirs(str(root / "backlog.db"))
     assert mode(root) == 0o755
+
+
+def test_ensure_dirs_rejects_private_directory_under_writable_parent(tmp_path):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    os.chmod(shared, 0o777)
+    private = shared / "private"
+    private.mkdir(mode=0o700)
+    os.chmod(private, 0o700)
+    with pytest.raises(PermissionError, match="unsafe writable parent"):
+        paths.ensure_dirs(str(private / "backlog.db"))
+
+
+@pytest.mark.parametrize("filename", ["backlog.db", "backlog.db.lock", "backlog.db-wal", "backlog.db-shm", "backlog.db-journal"])
+def test_ensure_dirs_rejects_public_state_file(tmp_path, filename):
+    root = tmp_path / "state"
+    root.mkdir(mode=0o700)
+    os.chmod(root, 0o700)
+    path = root / filename
+    path.touch(mode=0o666)
+    os.chmod(path, 0o644)
+    with pytest.raises(PermissionError, match="mode 0600"):
+        paths.ensure_dirs(str(root / "backlog.db"))
+
+
+def test_ensure_dirs_rejects_symlinks(tmp_path):
+    root = tmp_path / "state"
+    root.mkdir(mode=0o700)
+    os.chmod(root, 0o700)
+    (root / "backlog.db").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(PermissionError, match="regular file"):
+        paths.ensure_dirs(str(root / "backlog.db"))
+    (root / "backlog.db").unlink()
+    (root / "logs").rmdir()
+    (root / "logs").symlink_to(tmp_path)
+    with pytest.raises(PermissionError, match="directory"):
+        paths.ensure_dirs(str(root / "backlog.db"))
 
 
 def _old_schema(version):

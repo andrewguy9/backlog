@@ -28,7 +28,9 @@ class SpawnFailure:
 
 def open_log(dbpath: str, head: Task, tag: str, argv: list[str], note: str | None = None) -> tuple[IO[bytes], str]:
     path = paths.log_path(dbpath, head.id, tag)
-    f = open(path, "wb")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    os.fchmod(fd, 0o600)
+    f = os.fdopen(fd, "wb")
     if argv:
         f.write((shlex.join(argv) + "\n").encode("utf-8", "surrogateescape"))
     if note:

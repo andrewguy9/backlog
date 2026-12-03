@@ -1,13 +1,13 @@
 """Where backlog keeps its state and its socket (PLAN section 3).
 
-One daemon per user, so one place for each: the user's data directory and the
-user's runtime directory. Both can be pointed elsewhere explicitly, and a CLI
-and a daemon with the same environment agree without being told.
+One daemon per user. Its default socket and database live in the same private
+data directory; a CLI and daemon with the same environment agree on the path.
 """
 
 from __future__ import annotations
 
 import os
+import stat
 
 
 def data_dir() -> str:
@@ -36,27 +36,56 @@ def log_path(db: str, head_id: str, pid: int | str) -> str:
 
 
 def socket_path(override: str | None = None) -> str:
-    """Where the CLI finds backlogd and where backlogd listens: explicit, else
-    BACKLOG_SOCKET, else the user's runtime directory, else the per-user /tmp
-    name macOS and headless sessions fall back to."""
+    """The explicit path, BACKLOG_SOCKET, or our private data directory."""
     if override:
         return override
     env = os.environ.get("BACKLOG_SOCKET")
     if env:
         return env
-    runtime = os.environ.get("XDG_RUNTIME_DIR")
-    if runtime:
-        return os.path.join(runtime, "backlogd.sock")
-    return f"/tmp/backlogd-{os.getuid()}.sock"
+    return os.path.join(os.path.abspath(data_dir()), "backlogd.sock")
+
+
+def require_private_dir(path: str) -> None:
+    """Create a private directory or reject one we cannot trust."""
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    info = os.lstat(path)  # do not follow a directory symlink
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise PermissionError(f"{path} must be a directory owned by uid {os.geteuid()} with mode 0700 (or stricter)")
+    parent = os.path.realpath(os.path.dirname(os.path.abspath(path)))
+    while True:
+        ancestor = os.stat(parent)
+        # A writable parent can rename and replace a private child. A sticky
+        # directory such as /tmp is safe when owned by root or this user.
+        if ancestor.st_mode & 0o022 and not (ancestor.st_mode & stat.S_ISVTX and ancestor.st_uid in (0, os.geteuid())):
+            raise PermissionError(f"{path} has an unsafe writable parent: {parent}")
+        next_parent = os.path.dirname(parent)
+        if next_parent == parent:
+            break
+        parent = next_parent
+
+
+def require_private_file(path: str) -> None:
+    """Existing SQLite and lock files may not be shared or symlinks."""
+    if not os.path.lexists(path):
+        return
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise PermissionError(f"{path} must be a regular file owned by uid {os.geteuid()} with mode 0600 (or stricter)")
 
 
 def ensure_dirs(db: str) -> None:
-    """The data dir and logs dir, private to the daemon. Existing modes are kept."""
+    """Create private state, rejecting insecure existing files and directories."""
     for d in (os.path.dirname(db), logs_dir(db)):
-        if not os.path.isdir(d):
-            os.makedirs(d, mode=0o700, exist_ok=True)
-            os.chmod(d, 0o700)
-    if not os.path.exists(db):
-        fd = os.open(db, os.O_CREAT | os.O_RDWR, 0o600)
-        os.fchmod(fd, 0o600)
-        os.close(fd)
+        require_private_dir(d)
+    for path in (db, lock_path(db), db + "-wal", db + "-shm", db + "-journal"):
+        require_private_file(path)
+    if not os.path.lexists(db):
+        try:
+            fd = os.open(db, os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except FileExistsError:
+            require_private_file(db)
+        else:
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)

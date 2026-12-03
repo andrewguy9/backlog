@@ -16,7 +16,11 @@ else therefore supplies no runnable work for this daemon. The socket is
 `0600`; newly created database and log directories are private and nothing
 but the daemon opens them. Keep the database directory private: uid columns
 cannot authenticate rows if another account can directly edit the SQLite
-file. Do not run `backlogd` as root: its tasks inherit its privileges.
+file. At startup, `backlogd` rejects state files or directories that are
+symlinks, belong to another uid, or grant access to another account. It also
+requires the listening socket's directory to be private. The CLI checks the
+server's uid before sending a request. Do not run `backlogd` as root: its tasks
+inherit its privileges.
 
 ## Prerequisites and source
 
@@ -50,6 +54,7 @@ backlog venv afterwards so the two cannot drift:
 ## Install
 
 ```sh
+install -d -m 0700 "$HOME/.local/share/backlog"
 python3 -m venv "$HOME/.local/share/backlog/venv"
 "$HOME/.local/share/backlog/venv/bin/python" -m pip install .
 export PATH="$HOME/.local/share/backlog/venv/bin:$PATH"
@@ -68,10 +73,9 @@ backlogd -t
 ```
 
 `-t` echoes each command line as it starts, which is what you want while
-getting acquainted. The daemon listens on `$XDG_RUNTIME_DIR/backlogd.sock`,
-or `/tmp/backlogd-<uid>.sock` where there is no runtime directory (macOS,
-some headless sessions), and keeps its database and logs in
-`~/.local/share/backlog`. It needs `reserved`: if yours is not at the SDK's
+getting acquainted. The daemon listens on
+`~/.local/share/backlog/backlogd.sock` and keeps its database and logs in
+that same private directory. It needs `reserved`: if yours is not at the SDK's
 default socket, pass `--socket PATH` or set `RESERVED_SOCKET` in that shell.
 
 Tasks inherit the daemon's environment, so start it from a shell whose `PATH`
@@ -116,7 +120,7 @@ wins:
 
 1. `--socket PATH` on the command line.
 2. `BACKLOG_SOCKET`.
-3. `$XDG_RUNTIME_DIR/backlogd.sock`, else `/tmp/backlogd-<uid>.sock`.
+3. `<data dir>/backlogd.sock` (normally `~/.local/share/backlog/backlogd.sock`).
 
 The daemon listens on the same path by the same rule (`--listen` instead of
 `--socket`, which it uses for `reserved`), and keeps its state in:
@@ -124,6 +128,17 @@ The daemon listens on the same path by the same rule (`--listen` instead of
 1. `--db PATH`, or `BACKLOG_DB`, a database path.
 2. `BACKLOG_HOME`, a directory holding `backlog.db`, its lock and `logs/`.
 3. `$XDG_DATA_HOME/backlog`, normally `~/.local/share/backlog`.
+
+The daemon creates missing state directories with mode `0700` and the database
+and lock with mode `0600`. Existing state directories must be owned by the
+daemon's uid and have no group or other access; existing database, lock, and
+SQLite journal files must be regular files owned by that uid with no group or
+other access. Writable parent directories also fail unless they use the sticky
+bit and belong to root or the daemon's uid. The socket directory has the same
+directory requirement, even
+for an explicit `BACKLOG_SOCKET` or `--listen`. Correct permissions before
+starting (`chmod 700 <data-dir> <data-dir>/logs` and `chmod 600` on state files).
+Use a separate private socket directory if the database is elsewhere.
 
 A second queue beside the first, for example to test scripts, is a second
 daemon with its own `BACKLOG_HOME` and `BACKLOG_SOCKET`, and a shell that
@@ -160,6 +175,8 @@ if you plan to reinstall; it is the queue and its history.
 | --- | --- |
 | `backlogd is not running (no daemon at ...)` | Exactly that, or the CLI is looking at a different socket than the daemon listens on. Compare `BACKLOG_SOCKET` and `--socket` between the daemon's shell and yours. Exit code 3. |
 | `cannot connect to backlogd at ...: permission denied`, or `backlogd closed the connection` | The daemon at that socket is another user's. Its socket is `0600`, and it hangs up on any other uid that gets through and says so in its own output. Check which socket you are talking to. |
+| `backlogd at ... is uid ..., expected uid ...` | The socket belongs to another user's process. The CLI refused to send a request. Check `BACKLOG_SOCKET` and `--socket`. |
+| `... must be a directory ... mode 0700` or `... must be a regular file ... mode 0600` | State or socket permissions are unsafe. Check ownership with `ls -ld`, correct modes on files you own, and use a private socket directory. |
 | `another backlogd holds .../backlog.db.lock` | A second daemon on the same database, often one left in another terminal. Stop it. |
 | `reserved unavailable` or `reserved restarted`, then exit 1 | `reserved` is down or its socket is elsewhere. Run `reserve-status` with the same `RESERVED_SOCKET` the daemon had, then start `backlogd` again. |
 | Tasks fail with exit 126 | `backlog task logs <id>` names which: the working directory is missing, the requirements no longer parse against the current `reserved`, or an owned task references a missing or foreign type. Foreign and legacy tasks remain untouched and invisible. |

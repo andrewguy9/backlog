@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import socket
 from typing import Any
 
@@ -31,6 +32,14 @@ class Client:
         except PermissionError as exc:
             self.sock.close()
             raise DaemonNotRunning(f"cannot connect to backlogd at {path}: permission denied") from exc
+        try:
+            uid = protocol.peer_uid(self.sock)
+        except OSError as exc:
+            self.sock.close()
+            raise DaemonNotRunning(f"cannot identify backlogd at {path}: {exc}") from exc
+        if uid != os.geteuid():
+            self.sock.close()
+            raise DaemonNotRunning(f"backlogd at {path} is uid {uid}, expected uid {os.geteuid()}")
         self.rfile = self.sock.makefile("rb")
         self.rid = 0
 

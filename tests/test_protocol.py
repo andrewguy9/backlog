@@ -78,6 +78,35 @@ def test_socket_is_private_to_the_daemon(served):
     assert stat.S_IMODE(os.stat("b.sock").st_mode) == 0o600
 
 
+def test_listener_rejects_public_socket_directory(tmp_path):
+    public = tmp_path / "public"
+    public.mkdir()
+    os.chmod(public, 0o755)
+    with pytest.raises(PermissionError, match="mode 0700"):
+        server.Listener(None, str(public / "backlogd.sock"))
+
+
+def test_client_rejects_another_uid_before_sending(monkeypatch):
+    class FakeSocket:
+        closed = False
+
+        def connect(self, path):
+            assert path == "someone.sock"
+
+        def close(self):
+            self.closed = True
+
+        def sendall(self, data):
+            raise AssertionError("client sent a request to the wrong uid")
+
+    sock = FakeSocket()
+    monkeypatch.setattr(client.socket, "socket", lambda *args: sock)
+    monkeypatch.setattr(client.protocol, "peer_uid", lambda _: os.geteuid() + 1)
+    with pytest.raises(client.DaemonNotRunning, match="expected uid"):
+        client.Client("someone.sock")
+    assert sock.closed
+
+
 def test_client_without_daemon(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     with pytest.raises(client.DaemonNotRunning):
