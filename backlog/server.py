@@ -50,6 +50,9 @@ class Listener:
         self.path = path
         self.log = log
         self.uid = policy.daemon_uid()
+        problem = paths.socket_path_problem(path)
+        if problem:
+            raise OSError(problem)
         paths.require_private_dir(os.path.dirname(os.path.abspath(path)), self.uid)
         if os.path.lexists(path):
             info = os.lstat(path)

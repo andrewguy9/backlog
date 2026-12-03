@@ -7,7 +7,7 @@ import threading
 
 import pytest
 
-from backlog import client, db, policy, protocol, server, store
+from backlog import client, db, paths, policy, protocol, server, store
 from backlog.model import BySubmission, ByType, State, Task, Type
 from tests.conftest import make_type
 
@@ -78,12 +78,17 @@ def test_socket_is_private_to_the_daemon(served):
     assert stat.S_IMODE(os.stat("b.sock").st_mode) == 0o600
 
 
-def test_listener_rejects_public_socket_directory(tmp_path):
-    public = tmp_path / "public"
-    public.mkdir()
-    os.chmod(public, 0o755)
+def test_listener_rejects_public_socket_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # relative: tmp_path is longer than a socket path may be
+    os.mkdir("public")
+    os.chmod("public", 0o755)
     with pytest.raises(PermissionError, match="mode 0700"):
-        server.Listener(None, str(public / "backlogd.sock"))
+        server.Listener(None, "public/backlogd.sock")
+
+
+def test_listener_refuses_a_path_too_long_to_bind(tmp_path):
+    with pytest.raises(OSError, match="BACKLOG_SOCKET"):
+        server.Listener(None, str(tmp_path / ("x" * paths.SUN_PATH_MAX) / "backlogd.sock"))
 
 
 def test_client_side_peer_uid_names_the_listener(served):

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 
 
 def data_dir() -> str:
@@ -43,6 +44,26 @@ def socket_path(override: str | None = None) -> str:
     if env:
         return env
     return os.path.join(os.path.abspath(data_dir()), "backlogd.sock")
+
+
+# sizeof(sockaddr_un.sun_path), NUL included: 104 on macOS and the BSDs, 108 on Linux.
+SUN_PATH_MAX = 104 if sys.platform == "darwin" or "bsd" in sys.platform else 108
+
+
+def socket_path_problem(path: str) -> str | None:
+    """Why `path` cannot be bound or connected as a Unix socket, or None.
+
+    The kernel's address structure holds SUN_PATH_MAX bytes including the
+    terminator, and bind() fails past that with an error that names no
+    remedy. Since the default socket now lives under the data directory,
+    its length follows the home directory's, which the user did not choose.
+    Say what is wrong and what to do about it before touching the socket.
+    """
+    n = len(os.fsencode(path))
+    if n >= SUN_PATH_MAX:
+        return (f"socket path is {n} bytes; this system allows {SUN_PATH_MAX - 1}: "
+                f"set BACKLOG_SOCKET (or --listen / --socket) to a shorter path ({path})")
+    return None
 
 
 def require_private_dir(path: str, uid: int) -> None:

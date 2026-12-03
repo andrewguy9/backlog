@@ -66,6 +66,15 @@ def test_socket_discovery_order(tmp_path, monkeypatch):
     assert paths.socket_path() == str(tmp_path / "home" / "backlogd.sock")
 
 
+def test_socket_path_length_is_checked_before_bind():
+    fits = "/" + "x" * (paths.SUN_PATH_MAX - 2)  # longest the kernel accepts
+    assert paths.socket_path_problem(fits) is None
+    assert paths.socket_path_problem("b.sock") is None  # relative paths count as spelled
+    problem = paths.socket_path_problem(fits + "y")
+    assert "BACKLOG_SOCKET" in problem and str(paths.SUN_PATH_MAX - 1) in problem
+    assert "é".encode() != b"e" and paths.socket_path_problem("/" + "é" * (paths.SUN_PATH_MAX // 2))  # bytes, not characters
+
+
 def test_ensure_dirs_rejects_public_directory_without_changing_it(tmp_path):
     root = tmp_path / "odd"
     root.mkdir()

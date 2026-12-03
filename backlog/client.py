@@ -5,7 +5,7 @@ from __future__ import annotations
 import socket
 from typing import Any
 
-from backlog import db, policy, protocol, store
+from backlog import db, paths, policy, protocol, store
 from backlog.model import IllegalTransition
 
 _ERRORS = {"DbError": db.DbError, "SchemaTooNew": db.SchemaTooNew, "IllegalTransition": IllegalTransition}
@@ -22,6 +22,9 @@ class ServerError(Exception):
 class Client:
     def __init__(self, path: str) -> None:
         self.path = path
+        problem = paths.socket_path_problem(path)
+        if problem:
+            raise DaemonNotRunning(problem)
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             self.sock.connect(path)
