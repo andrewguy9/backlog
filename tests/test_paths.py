@@ -86,6 +86,22 @@ def test_ensure_dirs_rejects_private_directory_under_writable_parent(tmp_path):
         paths.ensure_dirs(str(private / "backlog.db"))
 
 
+def test_ensure_dirs_rejects_symlink_component_under_writable_parent(tmp_path):
+    """The resolved tree is private, but a component of the spelled path is a
+    symlink in a directory anyone can write. Whoever repoints the link chooses
+    the daemon's state directory, so the spelled path's parents count too."""
+    real = tmp_path / "real" / "state"
+    real.mkdir(parents=True, mode=0o700)
+    os.chmod(real.parent, 0o700)
+    os.chmod(real, 0o700)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    os.chmod(shared, 0o777)
+    (shared / "link").symlink_to(tmp_path / "real")
+    with pytest.raises(PermissionError, match="unsafe writable parent"):
+        paths.ensure_dirs(str(shared / "link" / "state" / "backlog.db"))
+
+
 @pytest.mark.parametrize("filename", ["backlog.db", "backlog.db.lock", "backlog.db-wal", "backlog.db-shm", "backlog.db-journal"])
 def test_ensure_dirs_rejects_public_state_file(tmp_path, filename):
     root = tmp_path / "state"

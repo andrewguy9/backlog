@@ -51,17 +51,29 @@ def require_private_dir(path: str) -> None:
     info = os.lstat(path)  # do not follow a directory symlink
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise PermissionError(f"{path} must be a directory owned by uid {os.geteuid()} with mode 0700 (or stricter)")
-    parent = os.path.realpath(os.path.dirname(os.path.abspath(path)))
-    while True:
+    for parent in _ancestors(path):
         ancestor = os.stat(parent)
         # A writable parent can rename and replace a private child. A sticky
         # directory such as /tmp is safe when owned by root or this user.
         if ancestor.st_mode & 0o022 and not (ancestor.st_mode & stat.S_ISVTX and ancestor.st_uid in (0, os.geteuid())):
             raise PermissionError(f"{path} has an unsafe writable parent: {parent}")
-        next_parent = os.path.dirname(parent)
-        if next_parent == parent:
-            break
-        parent = next_parent
+
+
+def _ancestors(path: str) -> set[str]:
+    """Every directory whose contents decide what `path` names.
+
+    That is each lexical ancestor, as the path is spelled, and each ancestor of
+    the resolved path. They differ when a component is a symlink: whoever can
+    write the directory holding the link can repoint it, so the directories
+    above the link matter as much as the directories above its target.
+    """
+    out: set[str] = set()
+    for start in (os.path.abspath(path), os.path.realpath(path)):
+        parent = os.path.dirname(start)
+        while parent not in out:
+            out.add(parent)
+            parent = os.path.dirname(parent)
+    return out
 
 
 def require_private_file(path: str) -> None:
