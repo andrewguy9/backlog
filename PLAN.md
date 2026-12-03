@@ -120,7 +120,7 @@ one environment variable.
 
 | Item     | Default                                   | Override |
 |----------|-------------------------------------------|----------|
-| data dir | `$XDG_DATA_HOME/backlog`, normally `~/.local/share/backlog` | `BACKLOG_HOME` |
+| data dir | `~/.backlog`                              | `BACKLOG_HOME` |
 | database | `<data dir>/backlog.db`                   | `--db` on `backlogd`, or `BACKLOG_DB` |
 | lock     | `<database>.lock`                         | derived from the database path |
 | logs     | `<directory of database>/logs/<task id>.<pid>.log` | derived from the database path |
@@ -129,9 +129,18 @@ one environment variable.
 The database, lock and logs are the daemon's alone (8.0). The CLI knows only
 the socket.
 
-**Decision:** same per-user default on macOS and Linux. `~/Library/Application Support`
-would be the macOS convention, but one path is easier to document and the
-README already says "the backlog data directory".
+**Decision: `~/.backlog`, not `$XDG_DATA_HOME/backlog`.** The directory's
+contents are executed, so it has the requirements of `~/.ssh`: every
+ancestor unwritable by other accounts (section 3, Permissions). The home
+directory is kept that way on every distribution because `sshd` under
+StrictModes refuses otherwise; `~/.local/share` is not. Ubuntu and Debian
+give each account a private group and a 002 umask, so `~/.local` and
+`~/.local/share` are `0775` and the XDG default would be refused on the
+first run on the most common hosts. Judging whether a group is private would
+need account enumeration, which is slow and incomplete under LDAP, so the
+daemon judges by mode and ownership alone and lives where that judgement
+passes. The same path on macOS and Linux; the venv is code, not state, and
+may stay under `~/.local/share`.
 
 **Decision: one daemon per user, so one place to look.** There is no
 machine-wide location that wins over the per-user one; under the single-user

@@ -18,8 +18,8 @@ UID = os.getuid()  # whose rows these tests create and read
 def test_discovery_order(tmp_path, monkeypatch):
     monkeypatch.delenv("BACKLOG_HOME", raising=False)
     monkeypatch.delenv("BACKLOG_DB", raising=False)
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
-    assert paths.data_dir() == str(tmp_path / "xdg" / "backlog")  # the user's own
+    monkeypatch.setenv("HOME", str(tmp_path / "me"))
+    assert paths.data_dir() == str(tmp_path / "me" / ".backlog")  # beside ~/.ssh, not under ~/.local/share
     monkeypatch.setenv("BACKLOG_HOME", str(tmp_path / "mine"))
     assert paths.data_dir() == str(tmp_path / "mine")  # unless told otherwise
     monkeypatch.setenv("BACKLOG_DB", str(tmp_path / "elsewhere.db"))

@@ -402,7 +402,7 @@ no service files in this release. [INSTALL.md](INSTALL.md) has the install,
 run, verify, upgrade and remove steps. The short version:
 
 ```bash
-install -d -m 0700 "$HOME/.local/share/backlog"
+install -d -m 0700 "$HOME/.backlog"
 python3 -m venv ~/.local/share/backlog/venv
 ~/.local/share/backlog/venv/bin/python -m pip install .
 export PATH="$HOME/.local/share/backlog/venv/bin:$PATH"

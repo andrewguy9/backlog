@@ -58,7 +58,7 @@ backlog venv afterwards so the two cannot drift:
 ## Install
 
 ```sh
-install -d -m 0700 "$HOME/.local/share/backlog"
+install -d -m 0700 "$HOME/.backlog"
 python3 -m venv "$HOME/.local/share/backlog/venv"
 "$HOME/.local/share/backlog/venv/bin/python" -m pip install .
 export PATH="$HOME/.local/share/backlog/venv/bin:$PATH"
@@ -77,9 +77,8 @@ backlogd -t
 ```
 
 `-t` echoes each command line as it starts, which is what you want while
-getting acquainted. The daemon listens on
-`~/.local/share/backlog/backlogd.sock` and keeps its database and logs in
-that same private directory. It needs `reserved`: if yours is not at the SDK's
+getting acquainted. The daemon listens on `~/.backlog/backlogd.sock` and
+keeps its database and logs in that same private directory. It needs `reserved`: if yours is not at the SDK's
 default socket, pass `--socket PATH` or set `RESERVED_SOCKET` in that shell.
 
 Tasks inherit the daemon's environment, so start it from a shell whose `PATH`
@@ -124,14 +123,24 @@ wins:
 
 1. `--socket PATH` on the command line.
 2. `BACKLOG_SOCKET`.
-3. `<data dir>/backlogd.sock` (normally `~/.local/share/backlog/backlogd.sock`).
+3. `<data dir>/backlogd.sock` (normally `~/.backlog/backlogd.sock`).
 
 The daemon listens on the same path by the same rule (`--listen` instead of
 `--socket`, which it uses for `reserved`), and keeps its state in:
 
 1. `--db PATH`, or `BACKLOG_DB`, a database path.
 2. `BACKLOG_HOME`, a directory holding `backlog.db`, its lock and `logs/`.
-3. `$XDG_DATA_HOME/backlog`, normally `~/.local/share/backlog`.
+3. `~/.backlog`.
+
+The state lives directly under the home directory, beside `~/.ssh`, and not
+under `~/.local/share`, for the reason given next: every directory above it
+must be unwritable by other accounts, and the home directory is the one place
+distributions keep that way, because `sshd` refuses a group-writable home
+too. `~/.local/share` is not kept that way. On Ubuntu and Debian each account
+has a private group of its own name and a login umask of 002, so everything
+the user creates, `~/.local` and `~/.local/share` included, is `0775`. The
+group has one member, but the daemon judges by mode and ownership alone and
+would refuse it.
 
 The daemon creates missing state directories with mode `0700` and the database
 and lock with mode `0600`. Existing state directories must be owned by the
@@ -189,8 +198,8 @@ forward on open by whichever command opens it first; a daemon or CLI older
 than the database refuses to open it, so upgrade the venv once for both
 commands rather than mixing versions.
 
-Remove: stop the daemon and delete the venv. Keep `~/.local/share/backlog`
-if you plan to reinstall; it is the queue and its history.
+Remove: stop the daemon and delete the venv, `~/.local/share/backlog/venv`.
+Keep `~/.backlog` if you plan to reinstall; it is the queue and its history.
 
 ## Troubleshooting
 

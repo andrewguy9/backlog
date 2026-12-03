@@ -1,7 +1,17 @@
 """Where backlog keeps its state and its socket (PLAN section 3).
 
 One daemon per user. Its default socket and database live in the same private
-data directory; a CLI and daemon with the same environment agree on the path.
+data directory, `~/.backlog`; a CLI and daemon with the same environment agree
+on the path.
+
+Why directly under the home directory and not `$XDG_DATA_HOME`: the contents
+of this directory get executed, so the directory has the same requirements as
+`~/.ssh` and lives where `~/.ssh` lives. Every ancestor must be unwritable by
+anyone else (see `ancestor_refusal`). Distributions keep the home directory
+that way because sshd refuses to work otherwise, and nobody keeps
+`~/.local/share` that way: on Ubuntu and Debian the per-user umask of 002
+makes it group-writable, so the XDG default would be refused on the most
+common hosts.
 """
 
 from __future__ import annotations
@@ -12,12 +22,8 @@ import sys
 
 
 def data_dir() -> str:
-    """The daemon's private directory: database, lock, logs."""
-    home = os.environ.get("BACKLOG_HOME")
-    if home:
-        return home
-    xdg = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
-    return os.path.join(xdg, "backlog")
+    """The daemon's private directory: database, lock, logs, socket."""
+    return os.environ.get("BACKLOG_HOME") or os.path.expanduser("~/.backlog")
 
 
 def db_path(override: str | None = None) -> str:
