@@ -943,6 +943,12 @@ checked against docopt-ng 0.9.0 before writing this:
 - Single-letter options with values (`-N 2`, `-n 20`, `-a file`) parse
   wherever they appear relative to the positionals, so `type create name
   reqs -N 2` and `type create -N 2 name reqs` are both fine.
+- A required `-- <script>...` also works, checked later against the same
+  docopt-ng: `type create t reqs -- sh -c 'echo --priority $1' -- {}` yields
+  the five script tokens verbatim, including the script's own `--priority`
+  and its second `--`, and `type create t reqs` or a bare trailing `--` is
+  a usage error. The CLI once split the script off before calling docopt
+  and the usage line could not show it, which confused the first user.
 
 The `-- <script>` tail of `type create` is still split off before docopt
 sees it, the way `reserve` does, so a script that itself contains `--` or
@@ -958,7 +964,7 @@ positional could begin with a dash, `[--]` precedes it.
 backlog
 
 Usage:
-    backlog type create [--replace] [--priority=<p>] [-N <k>] [-n <k> | -m] [--venv=<dir>] <name> <requirements>
+    backlog type create [--replace] [--priority=<p>] [-N <k>] [-n <k> | -m] [--venv=<dir>] <name> <requirements> -- <script>...
     backlog type list
     backlog type show <name>
     backlog task create [--async] [--dry-run] [--null] [-a <file>] [--colsep=<regex>] <type> [--] [<args>...]
@@ -973,8 +979,6 @@ Usage:
     backlog submission list [<type>]
     backlog (-h | --help)
     backlog --version
-
-Append -- <script...> to `type create`.
 
 Options:
     --socket=<path>     backlogd's socket [default: BACKLOG_SOCKET, then <data dir>/backlogd.sock].

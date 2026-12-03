@@ -22,13 +22,18 @@ def t(served, no_constraint_check):
     return "t"
 
 
-def test_split_script():
-    assert cli.split_script(["type", "create", "a", "b", "--", "x", "--", "y"]) == (["type", "create", "a", "b"], ["x", "--", "y"])
-    assert cli.split_script(["task", "create", "t", "--", "x"]) == (["task", "create", "t", "--", "x"], [])
+def test_script_after_dashes_is_kept_verbatim(served, no_constraint_check):
+    """docopt stops reading options at --, so the script's own flags and even a
+    second -- reach the type untouched. Scripts need that: `sh -c ... -- {}`."""
+    rc, _, err = run("type", "create", "t", "type=cpu", "--", "sh", "-c", "echo --priority $1", "--", "{}")
+    assert rc == 0, err
+    rc, out, _ = run("type", "show", "t")
+    assert "sh -c 'echo --priority $1' -- {}" in out
 
 
 def test_type_create_errors(served, no_constraint_check):
-    assert run("type", "create", "t", "type=cpu")[0] == 1  # no script
+    assert run("type", "create", "t", "type=cpu")[0] == 2  # no script: a usage error, the pattern requires -- <script>...
+    assert run("type", "create", "t", "type=cpu", "--")[0] == 2  # an empty script is one too
     assert run("type", "create", "t", "type=cpu", "-n", "3", "-N", "2", "--", "echo", "{}")[0] == 1
     assert run("type", "create", "t", "type=cpu", "-n", "2", "--", "echo", "pre-{}")[0] == 1
     assert run("type", "create", "t", "type=cpu", "--venv", "/nonexistent", "--", "echo")[0] == 1

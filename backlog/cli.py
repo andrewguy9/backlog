@@ -14,7 +14,7 @@ from backlog.model import BySubmission, ByType, Selector, State, Type, now
 USAGE = """backlog
 
 Usage:
-    backlog type create [--socket=<path>] [--replace] [--priority=<p>] [-N <k>] [-n <k> | -m] [--venv=<dir>] <name> <requirements>
+    backlog type create [--socket=<path>] [--replace] [--priority=<p>] [-N <k>] [-n <k> | -m] [--venv=<dir>] <name> <requirements> -- <script>...
     backlog type list [--socket=<path>]
     backlog type show [--socket=<path>] <name>
     backlog task create [--socket=<path>] [--async] [--dry-run] [--null] [-a <file>] [--colsep=<regex>] <type> [--] [<args>...]
@@ -29,8 +29,6 @@ Usage:
     backlog submission list [--socket=<path>] [<type>]
     backlog (-h | --help)
     backlog --version
-
-Append -- <script...> to `type create`.
 
 Options:
     --socket=<path>     backlogd's socket. Defaults to BACKLOG_SOCKET, then
@@ -99,11 +97,10 @@ def _int(value: str, what: str) -> int:
 # ---------------------------------------------------------------- commands
 
 
-def type_create(conn, args, tail: list[str], out: IO[str]) -> int:
+def type_create(conn, args, out: IO[str]) -> int:
     from backlog import constraints
 
-    if not tail:
-        raise Refused("type create needs -- <script...>")
+    tail: list[str] = args["<script>"]  # everything after --, verbatim; docopt stops reading options there
     try:
         constraints.parse(args["<requirements>"])
     except ValueError as exc:
@@ -301,22 +298,13 @@ def submission_list(conn, args, out: IO[str]) -> int:
 # ---------------------------------------------------------------- entry
 
 
-def split_script(argv: list[str]) -> tuple[list[str], list[str]]:
-    """For `type create`, everything after the first `--` is the script."""
-    if argv[:2] == ["type", "create"] and "--" in argv:
-        i = argv.index("--")
-        return argv[:i], argv[i + 1 :]
-    return argv, []
-
-
 def main(argv: list[str] | None = None, out: IO[str] | None = None, err: IO[str] | None = None,
          stdin: IO[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     out = out or sys.stdout
     err = err or sys.stderr
-    head, tail = split_script(argv)
     try:
-        args = docopt(USAGE, argv=head, version=f"backlog {__version__}")
+        args = docopt(USAGE, argv=argv, version=f"backlog {__version__}")
     except DocoptExit as exc:
         print(exc, file=err)
         return EXIT_USAGE
@@ -326,7 +314,7 @@ def main(argv: list[str] | None = None, out: IO[str] | None = None, err: IO[str]
     try:
         conn = client.Client(sock)
         try:
-            return dispatch(conn, args, tail, out, err, stdin)
+            return dispatch(conn, args, out, err, stdin)
         finally:
             conn.close()
     except client.DaemonNotRunning as exc:
@@ -337,10 +325,10 @@ def main(argv: list[str] | None = None, out: IO[str] | None = None, err: IO[str]
         return EXIT_REFUSED
 
 
-def dispatch(conn, args, tail, out, err, stdin) -> int:
+def dispatch(conn, args, out, err, stdin) -> int:
     if args["type"]:
         if args["create"]:
-            return type_create(conn, args, tail, out)
+            return type_create(conn, args, out)
         if args["list"]:
             return type_list(conn, args, out)
         return type_show(conn, args, out)
