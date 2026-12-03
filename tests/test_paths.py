@@ -109,7 +109,7 @@ def test_ensure_dirs_rejects_private_directory_under_writable_parent(tmp_path):
     private = shared / "private"
     private.mkdir(mode=0o700)
     os.chmod(private, 0o700)
-    with pytest.raises(PermissionError, match="unsafe writable parent"):
+    with pytest.raises(PermissionError, match="untrusted parent"):
         paths.ensure_dirs(str(private / "backlog.db"), os.getuid())
 
 
@@ -125,62 +125,57 @@ def test_ensure_dirs_rejects_symlink_component_under_writable_parent(tmp_path):
     shared.mkdir()
     os.chmod(shared, 0o777)
     (shared / "link").symlink_to(tmp_path / "real")
-    with pytest.raises(PermissionError, match="unsafe writable parent"):
+    with pytest.raises(PermissionError, match="untrusted parent"):
         paths.ensure_dirs(str(shared / "link" / "state" / "backlog.db"), os.getuid())
 
 
-def test_ensure_dirs_rejects_foreign_owned_link_in_sticky_directory(tmp_path, monkeypatch):
+def st(mode, uid, kind=stat.S_IFDIR):
+    """A stat result with only what ancestor_refusal reads filled in."""
+    return os.stat_result((kind | mode, 0, 0, 1, uid, 0, 0, 0, 0, 0))
+
+
+def test_ancestor_trusted_when_root_or_ours_and_not_writable_by_others():
+    assert paths.ancestor_refusal(st(0o755, 0), st(0o755, 0), 1000) is None  # /, /home
+    assert paths.ancestor_refusal(st(0o700, 1000), st(0o700, 1000), 1000) is None  # ~
+    assert paths.ancestor_refusal(st(0o1777, 0), st(0o1777, 0), 1000) is None  # /tmp: sticky and root's
+    link, target = st(0o777, 1000, stat.S_IFLNK), st(0o700, 1000)
+    assert paths.ancestor_refusal(link, target, 1000) is None  # our own symlink into our own tree
+
+
+def test_ancestor_refused_when_a_stranger_owns_the_entry():
     """Sticky /tmp protects an entry from strangers, but its own owner can
-    replace it. Simulate another uid owning the link without needing root."""
-    target = tmp_path / "target"
-    target.mkdir(mode=0o700)
-    state = target / "state"
-    state.mkdir(mode=0o700)
-    shared = tmp_path / "sticky"
-    shared.mkdir()
-    os.chmod(shared, 0o1777)
-    link = shared / "link"
-    link.symlink_to(target, target_is_directory=True)
-    path = str(link / "state")
-    paths.require_private_dir(path, os.getuid())  # our own link is fine
-
-    real_lstat = os.lstat
-
-    def foreign_lstat(name, *args, **kwargs):
-        info = real_lstat(name, *args, **kwargs)
-        if os.fspath(name) == str(link):
-            values = list(info)
-            values[stat.ST_UID] = os.getuid() + 1
-            return os.stat_result(values)
-        return info
-
-    with monkeypatch.context() as m:
-        m.setattr(paths.os, "lstat", foreign_lstat)
-        with pytest.raises(PermissionError, match="path component owned by uid"):
-            paths.require_private_dir(path, os.getuid())
+    remove and replace it, so a stranger's symlink there is theirs to repoint."""
+    link, target = st(0o777, 1001, stat.S_IFLNK), st(0o700, 1000)
+    assert "owned by uid 1001" in paths.ancestor_refusal(link, target, 1000)
 
 
-def test_ensure_dirs_rejects_foreign_owned_ancestor_even_if_not_writable(tmp_path, monkeypatch):
-    parent = tmp_path / "parent"
-    parent.mkdir(mode=0o755)
-    os.chmod(parent, 0o755)
-    private = parent / "state"
-    private.mkdir(mode=0o700)
-    os.chmod(private, 0o700)
-    real_lstat = os.lstat
+def test_ancestor_refused_when_a_stranger_owns_the_directory_even_read_only():
+    """The owner can chmod it back to writable whenever they like."""
+    assert "owned by uid 1001" in paths.ancestor_refusal(st(0o755, 1001), st(0o755, 1001), 1000)
+    # our link, but it resolves into a stranger's directory
+    link, target = st(0o777, 1000, stat.S_IFLNK), st(0o755, 1001)
+    assert "resolves to a directory owned by uid 1001" in paths.ancestor_refusal(link, target, 1000)
 
-    def foreign_lstat(name, *args, **kwargs):
-        info = real_lstat(name, *args, **kwargs)
-        if os.fspath(name) == str(parent):
-            values = list(info)
-            values[stat.ST_UID] = os.getuid() + 1
-            return os.stat_result(values)
-        return info
 
-    with monkeypatch.context() as m:
-        m.setattr(paths.os, "lstat", foreign_lstat)
-        with pytest.raises(PermissionError, match="path component owned by uid"):
-            paths.require_private_dir(str(private), os.getuid())
+def test_ancestor_refused_when_writable_by_others_unless_sticky():
+    assert "writable" in paths.ancestor_refusal(st(0o777, 0), st(0o777, 0), 1000)
+    assert "writable" in paths.ancestor_refusal(st(0o775, 1000), st(0o775, 1000), 1000)  # group-writable counts
+    assert paths.ancestor_refusal(st(0o1777, 1000), st(0o1777, 1000), 1000) is None
+    assert "not a directory" in paths.ancestor_refusal(st(0o600, 1000, stat.S_IFREG), st(0o600, 1000, stat.S_IFREG), 1000)
+
+
+def test_own_symlink_in_a_sticky_directory_is_accepted(tmp_path):
+    """The real-filesystem half of the pure tests above: a layout like a
+    symlink of ours in /tmp pointing into our own private tree passes."""
+    target = tmp_path / "target" / "state"
+    target.mkdir(parents=True, mode=0o700)
+    os.chmod(target.parent, 0o700)
+    os.chmod(target, 0o700)
+    sticky = tmp_path / "sticky"
+    sticky.mkdir()
+    os.chmod(sticky, 0o1777)
+    (sticky / "link").symlink_to(tmp_path / "target", target_is_directory=True)
+    paths.require_private_dir(str(sticky / "link" / "state"), os.getuid())
 
 
 @pytest.mark.parametrize("filename", ["backlog.db", "backlog.db.lock", "backlog.db-wal", "backlog.db-shm", "backlog.db-journal"])

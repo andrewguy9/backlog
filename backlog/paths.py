@@ -73,35 +73,57 @@ def require_private_dir(path: str, uid: int) -> None:
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
         raise PermissionError(f"{path} must be a directory owned by uid {uid} with mode 0700 (or stricter)")
     for parent in _ancestors(path):
-        component = os.lstat(parent)
-        # A symlink's owner can remove and replace it even in a sticky
-        # directory. Check the component itself as well as its target.
-        if component.st_uid not in (0, uid):
-            raise PermissionError(f"{path} has a path component owned by uid {component.st_uid}, not root or uid {uid}: {parent}")
-        ancestor = os.stat(parent)
-        # The owner of a directory can change its mode and replace entries,
-        # even if its current mode grants nobody else write access.
-        if not stat.S_ISDIR(ancestor.st_mode) or ancestor.st_uid not in (0, uid):
-            raise PermissionError(f"{path} has a directory owned by uid {ancestor.st_uid}, not root or uid {uid}: {parent}")
-        # A writable parent can rename and replace a private child. A sticky
-        # directory such as /tmp is safe when owned by root or this user.
-        if ancestor.st_mode & 0o022 and not (ancestor.st_mode & stat.S_ISVTX and ancestor.st_uid in (0, uid)):
-            raise PermissionError(f"{path} has an unsafe writable parent: {parent}")
+        refusal = ancestor_refusal(os.lstat(parent), os.stat(parent), uid)
+        if refusal:
+            raise PermissionError(f"{path} has an untrusted parent {parent}: {refusal}")
 
 
-def _ancestors(path: str) -> set[str]:
-    """Every directory whose contents decide what `path` names.
+def ancestor_refusal(entry: os.stat_result, target: os.stat_result, uid: int) -> str | None:
+    """Why a component on the way to a private path cannot be trusted, or None.
+
+    `entry` is the component as named (lstat: the symlink itself, if it is
+    one) and `target` is what it resolves to (stat). The rule is the one
+    sshd applies under StrictModes: every component belongs to root or to the
+    user, and no directory on the way is writable by anyone else.
+
+    - Ownership of the entry: a symlink's owner can remove and replace it
+      even in a sticky directory, so the link itself must be ours or root's.
+    - Ownership of the directory: its owner can change its mode at will and
+      then replace entries, so a stranger's directory is unsafe whatever its
+      mode says right now.
+    - Mode of the directory: anyone who can write it can rename our child
+      away and put theirs in its place. A sticky directory such as /tmp is
+      the exception, since there only an entry's owner may remove it, and
+      the owner check above has already made sure that is us or root.
+
+    Pure so that it is tested with hand-made stat results: a test cannot
+    create a file another uid owns without being root.
+    """
+    if entry.st_uid not in (0, uid):
+        return f"owned by uid {entry.st_uid}, not root or uid {uid}"
+    if not stat.S_ISDIR(target.st_mode):
+        return "not a directory"
+    if target.st_uid not in (0, uid):
+        return f"resolves to a directory owned by uid {target.st_uid}, not root or uid {uid}"
+    if target.st_mode & 0o022 and not target.st_mode & stat.S_ISVTX:
+        return "writable by other users and not sticky"
+    return None
+
+
+def _ancestors(path: str) -> list[str]:
+    """Every directory whose contents decide what `path` names, nearest first.
 
     That is each lexical ancestor, as the path is spelled, and each ancestor of
     the resolved path. They differ when a component is a symlink: whoever can
     write the directory holding the link can repoint it, so the directories
-    above the link matter as much as the directories above its target.
+    above the link matter as much as the directories above its target. A list,
+    so the first refusal a bad path gets is the same every time.
     """
-    out: set[str] = set()
+    out: list[str] = []
     for start in (os.path.abspath(path), os.path.realpath(path)):
         parent = os.path.dirname(start)
         while parent not in out:
-            out.add(parent)
+            out.append(parent)
             parent = os.path.dirname(parent)
     return out
 
