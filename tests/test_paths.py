@@ -109,7 +109,7 @@ def test_ensure_dirs_rejects_private_directory_under_writable_parent(tmp_path):
     private = shared / "private"
     private.mkdir(mode=0o700)
     os.chmod(private, 0o700)
-    with pytest.raises(PermissionError, match="untrusted parent"):
+    with pytest.raises(PermissionError, match=f"untrusted parent .*: mode 0777 lets anyone write it"):
         paths.ensure_dirs(str(private / "backlog.db"), os.getuid())
 
 
@@ -158,8 +158,9 @@ def test_ancestor_refused_when_a_stranger_owns_the_directory_even_read_only():
 
 
 def test_ancestor_refused_when_writable_by_others_unless_sticky():
-    assert "writable" in paths.ancestor_refusal(st(0o777, 0), st(0o777, 0), 1000)
-    assert "writable" in paths.ancestor_refusal(st(0o775, 1000), st(0o775, 1000), 1000)  # group-writable counts
+    assert "mode 0777 lets anyone write it: chmod o-w" in paths.ancestor_refusal(st(0o777, 0), st(0o777, 0), 1000)
+    # Ubuntu's private-group umask: group-writable counts, and the message says which group and what to run
+    assert "mode 0775 lets group {group} (gid 0) write it: chmod g-w" in paths.ancestor_refusal(st(0o775, 1000), st(0o775, 1000), 1000)
     assert paths.ancestor_refusal(st(0o1777, 1000), st(0o1777, 1000), 1000) is None
     assert "not a directory" in paths.ancestor_refusal(st(0o600, 1000, stat.S_IFREG), st(0o600, 1000, stat.S_IFREG), 1000)
 

@@ -16,6 +16,7 @@ common hosts.
 
 from __future__ import annotations
 
+import grp
 import os
 import stat
 import sys
@@ -79,9 +80,17 @@ def require_private_dir(path: str, uid: int) -> None:
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
         raise PermissionError(f"{path} must be a directory owned by uid {uid} with mode 0700 (or stricter)")
     for parent in _ancestors(path):
-        refusal = ancestor_refusal(os.lstat(parent), os.stat(parent), uid)
+        target = os.stat(parent)
+        refusal = ancestor_refusal(os.lstat(parent), target, uid)
         if refusal:
-            raise PermissionError(f"{path} has an untrusted parent {parent}: {refusal}")
+            raise PermissionError(f"{path} has an untrusted parent {parent}: {refusal.format(group=_groupname(target.st_gid))}")
+
+
+def _groupname(gid: int) -> str:
+    try:
+        return grp.getgrgid(gid).gr_name
+    except KeyError:
+        return str(gid)
 
 
 def ancestor_refusal(entry: os.stat_result, target: os.stat_result, uid: int) -> str | None:
@@ -112,7 +121,12 @@ def ancestor_refusal(entry: os.stat_result, target: os.stat_result, uid: int) ->
     if target.st_uid not in (0, uid):
         return f"resolves to a directory owned by uid {target.st_uid}, not root or uid {uid}"
     if target.st_mode & 0o022 and not target.st_mode & stat.S_ISVTX:
-        return "writable by other users and not sticky"
+        mode = stat.S_IMODE(target.st_mode)
+        if mode & 0o002:
+            return f"mode {mode:04o} lets anyone write it: chmod o-w it, or set BACKLOG_HOME to a directory under private parents"
+        # The caller fills in {group}; this function stays free of lookups.
+        return (f"mode {mode:04o} lets group {{group}} (gid {target.st_gid}) write it: chmod g-w it, "
+                "or set BACKLOG_HOME to a directory under private parents")
     return None
 
 
