@@ -108,10 +108,13 @@ MIGRATIONS: dict[int, list[str]] = {
 def _migrate_type_names(conn: sqlite3.Connection) -> None:
     """Version 3 -> 4: types are named within a uid, not the whole database.
 
-    Rebuild the child tables as well: their old name-only foreign keys cannot
-    reference a (uid, name) key. Type ownership is checked when submitting
-    and launching. Retain the task -> submission foreign key and all rowids.
-    The caller disables foreign keys for this transaction, then checks them.
+    Rebuild the child tables as well, dropping their name-only foreign keys to
+    types. A composite FOREIGN KEY (uid, type) REFERENCES types(uid, name)
+    would be valid SQLite; we choose not to carry one, because a type that
+    vanishes under a pending task is already a handled case (FailPending 126,
+    "no longer exists") and ownership is checked at submission and at launch.
+    Retain the task -> submission foreign key and all rowids. The caller
+    disables foreign keys for this transaction, then checks them.
     """
     columns = {
         "types": "name, requirements, script, arity, priority, max_args, fill, venv, uid, created_at",

@@ -238,8 +238,11 @@ Notes on the schema:
 - **Type names belong to a uid.** `(uid, name)` is the key, so two accounts
   may each define `transcribe`. A submission resolves its type under its
   submitter's uid, and the scheduler resolves it under the daemon's uid.
-  The old name-only foreign keys are removed because they cannot reference a
-  composite key or preserve legacy rows whose owner was not recorded. The
+  The name-only foreign keys from submissions and tasks to types are dropped
+  by choice, not necessity: SQLite would accept `FOREIGN KEY (uid, type)
+  REFERENCES types(uid, name)`, but a type that vanishes under a pending task
+  is already a handled case (7.4, exit 126) and ownership is checked at
+  submission and at launch, so the constraint would buy nothing. The
   task-to-submission foreign key remains.
 - **`rowid` is the tie-breaker** for submission order. It is monotonic within
   a database as long as we never delete the highest row and reuse it, which
