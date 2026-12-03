@@ -146,7 +146,9 @@ The database, lock and SQLite journal files must be regular files owned by
 the daemon with no group or other access (`0600` or stricter); symlinks and
 unsafe existing modes are rejected. The socket is created `0600`, and the
 CLI verifies the server's uid before sending a request. Existing modes are
-never silently changed.
+never silently changed. Every directory and symlink component on the spelled
+and resolved path must be owned by root or the daemon's uid; those identities
+are inside the policy's trust boundary.
 
 ## 4. Data model
 

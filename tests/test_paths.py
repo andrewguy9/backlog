@@ -129,6 +129,60 @@ def test_ensure_dirs_rejects_symlink_component_under_writable_parent(tmp_path):
         paths.ensure_dirs(str(shared / "link" / "state" / "backlog.db"), os.getuid())
 
 
+def test_ensure_dirs_rejects_foreign_owned_link_in_sticky_directory(tmp_path, monkeypatch):
+    """Sticky /tmp protects an entry from strangers, but its own owner can
+    replace it. Simulate another uid owning the link without needing root."""
+    target = tmp_path / "target"
+    target.mkdir(mode=0o700)
+    state = target / "state"
+    state.mkdir(mode=0o700)
+    shared = tmp_path / "sticky"
+    shared.mkdir()
+    os.chmod(shared, 0o1777)
+    link = shared / "link"
+    link.symlink_to(target, target_is_directory=True)
+    path = str(link / "state")
+    paths.require_private_dir(path, os.getuid())  # our own link is fine
+
+    real_lstat = os.lstat
+
+    def foreign_lstat(name, *args, **kwargs):
+        info = real_lstat(name, *args, **kwargs)
+        if os.fspath(name) == str(link):
+            values = list(info)
+            values[stat.ST_UID] = os.getuid() + 1
+            return os.stat_result(values)
+        return info
+
+    with monkeypatch.context() as m:
+        m.setattr(paths.os, "lstat", foreign_lstat)
+        with pytest.raises(PermissionError, match="path component owned by uid"):
+            paths.require_private_dir(path, os.getuid())
+
+
+def test_ensure_dirs_rejects_foreign_owned_ancestor_even_if_not_writable(tmp_path, monkeypatch):
+    parent = tmp_path / "parent"
+    parent.mkdir(mode=0o755)
+    os.chmod(parent, 0o755)
+    private = parent / "state"
+    private.mkdir(mode=0o700)
+    os.chmod(private, 0o700)
+    real_lstat = os.lstat
+
+    def foreign_lstat(name, *args, **kwargs):
+        info = real_lstat(name, *args, **kwargs)
+        if os.fspath(name) == str(parent):
+            values = list(info)
+            values[stat.ST_UID] = os.getuid() + 1
+            return os.stat_result(values)
+        return info
+
+    with monkeypatch.context() as m:
+        m.setattr(paths.os, "lstat", foreign_lstat)
+        with pytest.raises(PermissionError, match="path component owned by uid"):
+            paths.require_private_dir(str(private), os.getuid())
+
+
 @pytest.mark.parametrize("filename", ["backlog.db", "backlog.db.lock", "backlog.db-wal", "backlog.db-shm", "backlog.db-journal"])
 def test_ensure_dirs_rejects_public_state_file(tmp_path, filename):
     root = tmp_path / "state"

@@ -137,8 +137,10 @@ The daemon creates missing state directories with mode `0700` and the database
 and lock with mode `0600`. Existing state directories must be owned by the
 daemon's uid and have no group or other access; existing database, lock, and
 SQLite journal files must be regular files owned by that uid with no group or
-other access. Writable parent directories also fail unless they use the sticky
-bit and belong to root or the daemon's uid. The socket directory has the same
+other access. Every parent directory and intermediate symlink must be owned by
+root or the daemon's uid. Writable parents also fail unless they use the sticky
+bit and belong to root or the daemon's uid. Root and processes running under
+the daemon's uid are trusted by this policy. The socket directory has the same
 directory requirement, even for an explicit `BACKLOG_SOCKET` or `--listen`.
 Correct permissions before starting (`chmod 700 <data-dir> <data-dir>/logs`
 and `chmod 600` on state files). Use a separate private socket directory if

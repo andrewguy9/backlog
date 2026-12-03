@@ -73,7 +73,16 @@ def require_private_dir(path: str, uid: int) -> None:
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
         raise PermissionError(f"{path} must be a directory owned by uid {uid} with mode 0700 (or stricter)")
     for parent in _ancestors(path):
+        component = os.lstat(parent)
+        # A symlink's owner can remove and replace it even in a sticky
+        # directory. Check the component itself as well as its target.
+        if component.st_uid not in (0, uid):
+            raise PermissionError(f"{path} has a path component owned by uid {component.st_uid}, not root or uid {uid}: {parent}")
         ancestor = os.stat(parent)
+        # The owner of a directory can change its mode and replace entries,
+        # even if its current mode grants nobody else write access.
+        if not stat.S_ISDIR(ancestor.st_mode) or ancestor.st_uid not in (0, uid):
+            raise PermissionError(f"{path} has a directory owned by uid {ancestor.st_uid}, not root or uid {uid}: {parent}")
         # A writable parent can rename and replace a private child. A sticky
         # directory such as /tmp is safe when owned by root or this user.
         if ancestor.st_mode & 0o022 and not (ancestor.st_mode & stat.S_ISVTX and ancestor.st_uid in (0, uid)):
