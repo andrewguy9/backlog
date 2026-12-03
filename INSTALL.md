@@ -97,7 +97,7 @@ its processes with it on most systems.
 In another shell with the same `PATH`:
 
 ```sh
-backlog type create smoke type=cpu,ram=1 -- sh -c 'echo hello {} from $(id -un)'
+backlog type create smoke ram=1 -- sh -c 'echo hello {} from $(id -un)'
 backlog task create smoke world
 backlog task logs "$(backlog task status smoke | awk '{print $1}')"
 backlog submission list
@@ -105,8 +105,10 @@ backlog submission list
 
 `task create` should print one progress line and `1 succeeded, 0 failed`.
 The log should read the command line, then `hello world from <you>`.
-`reserve-status` shows one entry named `backlogd` (the daemon's sentinel) and
-nothing else from backlog while idle.
+`reserve-status` shows one entry named `backlogd` (the daemon's sentinel,
+zero-size on whichever device `reserved` has) and nothing else from backlog
+while idle. The smoke type asks for `ram=1` with no device type so it runs on
+a GPU-only host as well as a laptop; real types name `type=cuda` or similar.
 
 On a GPU machine, also confirm the lease reaches the child:
 

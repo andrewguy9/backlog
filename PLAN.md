@@ -783,8 +783,12 @@ current rows for that batch:
 after one the daemon's ledger is empty while our children still occupy
 hardware, and the next launch would collide. Since `backlogd` delegates every
 task lease to its child, it holds nothing it could `check()`. So at startup
-it acquires one **sentinel** reservation, `Reservation("backlogd", DeviceConstraint("cpu"))`
-with no RAM or compute, and keeps that one open for its lifetime. The shell
+it acquires one **sentinel** reservation, `Reservation("backlogd", DeviceConstraint())`,
+with no device type, RAM or compute, and keeps that one open for its lifetime.
+The constraint names no type because the sentinel wants no hardware, only a
+lease to watch: a `reserved` configured with GPUs alone has no `cpu` device
+and refuses `DeviceConstraint("cpu")`, which is how the first GPU host found
+this out. The shell
 calls `check()` on it at every wakeup. `ReservationExpiredError` becomes the
 event `SentinelExpired`, which is fatal: go to 7.7 with exit code 1. The sentinel is the only `check()` call in the
 program; task leases are never checked, since the child's exit releases them
@@ -1341,8 +1345,9 @@ relevant milestone.
    already there and only the CLI changes. Leaving it out of v1.
 2. **The sentinel reservation** (7.6) assumes `reserved` accepts a
    constraint with no RAM or compute. **Confirmed** against reserved 0.1.0:
-   `Reservation("backlogd", DeviceConstraint("cpu"))` is granted as a
-   zero-size allocation and `check()` works on it. The fallback (keeping a
+   `Reservation("backlogd", DeviceConstraint())` is granted as a zero-size
+   allocation on whatever device exists and `check()` works on it. It must
+   not name a type: a GPU-only `reserved` has no `cpu` device. The fallback (keeping a
    copy of each task lease) is no longer needed.
 3. **Log retention.** `task clear` deletes logs (8.2). If logs should
    outlive their rows, drop that rule and add a `backlog logs prune` later.

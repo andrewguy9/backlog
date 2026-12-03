@@ -671,7 +671,7 @@ portable equivalent, so on macOS a crashed daemon can leave orphans running.
 ```
 lock     = flock(db_path + ".lock", exclusive)   # exit if already held
 db       = open(db_path)
-sentinel = Reservation("backlogd", DeviceConstraint("cpu")).__enter__()
+sentinel = Reservation("backlogd", DeviceConstraint()).__enter__()   # any device, zero of it
 
 # startup sweep
 for task in db.tasks(state=in_progress):
