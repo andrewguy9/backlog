@@ -872,7 +872,12 @@ the listening socket and every client connection. Requests are served inside
 `_wait`, synchronously, as the CLI used to serve itself against the database;
 the `Tick` that follows every wakeup lets the machine see what changed, which
 also means a submission launches at once instead of on the next poll. A
-client that connects and sends nothing costs one fd and no time.
+client that connects and sends nothing costs one fd and no time. None of
+these descriptors reach a task: the listening socket, accepted connections,
+the lock and the SQLite handle are all close-on-exec (Python's default for
+sockets and `os.open`, SQLite's `O_CLOEXEC`), and `Reservation.popen` passes
+only the lease. A task that could answer the CLI or outlive the lock would be
+a hole in the single-user boundary, so the tests pin the flag.
 
 **The single-user policy** (`policy.py`) is the first and so far only
 access rule, written as pure functions so it is tested without a socket, a

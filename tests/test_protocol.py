@@ -86,6 +86,25 @@ def test_listener_rejects_public_socket_directory(tmp_path, monkeypatch):
         server.Listener(None, "public/backlogd.sock")
 
 
+def test_daemon_sockets_are_close_on_exec(tmp_path, monkeypatch):
+    """Tasks are the daemon's children. The listening socket and every client
+    connection must be close-on-exec so a task cannot answer requests meant
+    for the daemon, or read a submission in flight. Python makes sockets
+    non-inheritable by default; pin that so a future change cannot undo it."""
+    monkeypatch.chdir(tmp_path)
+    listener = server.Listener(None, "c.sock")
+    try:
+        assert not listener.sock.get_inheritable()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.connect("c.sock")
+            listener.service([listener.sock.fileno()])
+            assert len(listener.clients) == 1
+            (accepted, _, _), = listener.clients.values()
+            assert not accepted.get_inheritable()
+    finally:
+        listener.close()
+
+
 def test_listener_refuses_a_path_too_long_to_bind(tmp_path):
     with pytest.raises(OSError, match="BACKLOG_SOCKET"):
         server.Listener(None, str(tmp_path / ("x" * paths.SUN_PATH_MAX) / "backlogd.sock"))

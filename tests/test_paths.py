@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from backlog import db, paths, runner
+from backlog import daemon, db, paths, runner
 from backlog.model import BySubmission
 from tests.conftest import make_type
 
@@ -51,6 +51,24 @@ def test_log_file_is_private_even_with_a_permissive_umask(tmp_path):
     finally:
         os.umask(old)
     assert mode(path) == 0o600
+
+
+def test_lock_and_log_descriptors_are_close_on_exec(tmp_path):
+    """The lock fd outlives every task the daemon spawns; if a task inherited
+    it, the daemon's exit would not release the lock while the task lived,
+    and a task could hold the queue hostage. The log fd is the task's own
+    stdout and is handed over explicitly by popen; the daemon's copy must
+    not leak into any other child."""
+    dbp = str(tmp_path / "home" / "backlog.db")
+    paths.ensure_dirs(dbp, os.getuid())
+    fd = daemon.acquire_lock(paths.lock_path(dbp), os.getuid())
+    try:
+        assert not os.get_inheritable(fd)
+    finally:
+        os.close(fd)
+    log, _ = runner.open_log(dbp, SimpleNamespace(id="task"), "pending", ["true"])
+    with log:
+        assert not os.get_inheritable(log.fileno())
 
 
 def test_socket_discovery_order(tmp_path, monkeypatch):

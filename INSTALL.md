@@ -20,7 +20,11 @@ file. At startup, `backlogd` rejects state files or directories that are
 symlinks, belong to another uid, or grant access to another account. It also
 requires the listening socket's directory to be private. The CLI checks the
 server's uid before sending a request. `backlogd` refuses to start as root:
-its tasks inherit its privileges, and nothing here needs them.
+its tasks inherit its privileges, and nothing here needs them. A task is
+started with its log as standard output and the `reserved` lease as its only
+other inherited descriptor: the listening socket, client connections, lock
+and database are close-on-exec, so a task cannot answer the CLI, read a
+submission in flight, or hold the lock after the daemon exits.
 
 ## Prerequisites and source
 
