@@ -78,16 +78,14 @@ backlog/
     env.py            venv environment, PR_SET_PDEATHSIG preexec
     cli.py            `backlog` entry point (docopt); a socket client, never opens the database
     protocol.py       wire format: newline JSON, tagged model objects, peer_uid()
-    store.py          the Store interface the CLI programs against; LocalStore over db + logs
+    policy.py         the single-user policy as pure functions: daemon_uid, admits, launch_refusal
+    store.py          the Store interface the CLI programs against; LocalStore over db + logs, scoped to one owner
     server.py         daemon side of the socket: dispatch, Listener for the shell's select loop
     client.py         CLI side: Store over the socket
     machine.py        the daemon's functional core: update(state, view, event) -> (state, commands)
     daemon.py         `backlogd` entry point (docopt) and the imperative shell around machine.update
     runner.py         launch one batch: reservation, popen, log header
     format.py         status table rendering
-  deploy/
-    backlogd.service       systemd user unit
-    com.backlog.backlogd.plist   launchd agent
   tests/
     test_constraints.py
     test_script.py
@@ -95,6 +93,9 @@ backlog/
     test_cli.py
     test_inputs.py
     test_watch.py
+    test_paths.py          discovery order, private modes, schema migration
+    test_protocol.py       wire format, peer_uid, dispatch, the real listener
+    test_policy.py         the policy's pure functions
     test_machine.py        the functional core: events in, commands out, no IO
     test_integration.py    the shell, end to end against a real reserved (cpu-only config)
 ```
@@ -119,39 +120,44 @@ one environment variable.
 
 | Item     | Default                                   | Override |
 |----------|-------------------------------------------|----------|
-| data dir | `/var/lib/backlog` if it exists (machine-wide queue), else `$XDG_DATA_HOME/backlog` or `~/.local/share/backlog` | `BACKLOG_HOME` |
+| data dir | `~/.backlog`                              | `BACKLOG_HOME` |
 | database | `<data dir>/backlog.db`                   | `--db` on `backlogd`, or `BACKLOG_DB` |
 | lock     | `<database>.lock`                         | derived from the database path |
 | logs     | `<directory of database>/logs/<task id>.<pid>.log` | derived from the database path |
-| socket   | `/run/backlog/backlogd.sock` if its directory exists, else `$XDG_RUNTIME_DIR/backlogd.sock`, else `/tmp/backlogd-<uid>.sock` | `--listen` on `backlogd`, `--socket` on `backlog`, or `BACKLOG_SOCKET` |
+| socket   | `<data dir>/backlogd.sock` | `--listen` on `backlogd`, `--socket` on `backlog`, or `BACKLOG_SOCKET` |
 
 The database, lock and logs are the daemon's alone (8.0). The CLI knows only
 the socket.
 
-**Decision:** same per-user default on macOS and Linux. `~/Library/Application Support`
-would be the macOS convention, but one path is easier to document and the
-README already says "the backlog data directory". The machine-wide directory
-is `/usr/local/var/backlog` on macOS, for symmetry, though no macOS
-system-service recipe exists.
+**Decision: `~/.backlog`, not `$XDG_DATA_HOME/backlog`.** The directory's
+contents are executed, so it has the requirements of `~/.ssh`: every
+ancestor unwritable by other accounts (section 3, Permissions). The home
+directory is kept that way on every distribution because `sshd` under
+StrictModes refuses otherwise; `~/.local/share` is not. Ubuntu and Debian
+give each account a private group and a 002 umask, so `~/.local` and
+`~/.local/share` are `0775` and the XDG default would be refused on the
+first run on the most common hosts. Judging whether a group is private would
+need account enumeration, which is slow and incomplete under LDAP, so the
+daemon judges by mode and ownership alone and lives where that judgement
+passes. The same path on macOS and Linux; the venv is code, not state, and
+may stay under `~/.local/share`.
 
-**Decision: the machine-wide directory wins over the per-user one** when both
-could apply. A per-user database gets created by any CLI invocation, so if the
-per-user path were preferred, a user who ran `backlog` once before the shared
-install would silently keep submitting to a private queue no daemon drains.
-`BACKLOG_HOME` is the explicit opt-out for a private queue beside the shared
-one. This is the opposite of reserved's socket order (runtime dir, then
-system) and deliberately so.
+**Decision: one daemon per user, so one place to look.** There is no
+machine-wide location that wins over the per-user one; under the single-user
+policy (8.0) a daemon serves only the account it runs as, so a shared path
+would be a daemon nobody else could use. Anything else is explicit:
+`BACKLOG_HOME` or `BACKLOG_DB` for the data, `BACKLOG_SOCKET`, `--listen`
+or `--socket` for the socket.
 
-**Permissions** (`paths.ensure_dirs`): the data directory is created `0700`
-and the database `0600`, on every install, because only the daemon opens
-them. Existing modes are never changed. The socket is created `0660` with the
-daemon's primary group, which on the system install is `gpu-users`. The
-system unit runs with `UMask=0077`.
-
-**Scope** (user's rule): install `backlogd` so that it is accessible to all
-the services or users who need to coordinate to share the hardware. Priority
-is only scheduled across the tasks one daemon sees, so a multi-user box wants
-one queue. Section 10 and INSTALL.md.
+**Permissions** (`paths.ensure_dirs`, `server.Listener`): state and socket
+directories must be owned by the daemon and private (`0700` or stricter).
+The database, lock and SQLite journal files must be regular files owned by
+the daemon with no group or other access (`0600` or stricter); symlinks and
+unsafe existing modes are rejected. The socket is created `0600`, and the
+CLI verifies the server's uid before sending a request. Existing modes are
+never silently changed. Every directory and symlink component on the spelled
+and resolved path must be owned by root or the daemon's uid; those identities
+are inside the policy's trust boundary.
 
 ## 4. Data model
 
@@ -164,10 +170,10 @@ PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
-);                                 -- holds schema_version = 1
+);                                 -- holds schema_version = 4
 
 CREATE TABLE IF NOT EXISTS types (
-    name         TEXT PRIMARY KEY,
+    name         TEXT    NOT NULL,
     requirements TEXT    NOT NULL,  -- raw DSL string, re-parsed by the daemon
     script       TEXT    NOT NULL,  -- JSON array of strings
     arity        INTEGER NOT NULL,  -- -N, or derived from the script
@@ -175,12 +181,14 @@ CREATE TABLE IF NOT EXISTS types (
     max_args     INTEGER,           -- -n: arguments per command line; NULL with -m
     fill         INTEGER NOT NULL DEFAULT 0,  -- 1: -m, as many as fit ARG_MAX
     venv         TEXT,              -- absolute path or NULL
-    created_at   TEXT    NOT NULL   -- ISO 8601 UTC
+    uid          INTEGER NOT NULL DEFAULT -1,  -- the owner, from the socket's peer credentials (8.0)
+    created_at   TEXT    NOT NULL,  -- ISO 8601 UTC
+    PRIMARY KEY (uid, name)
 );
 
 CREATE TABLE IF NOT EXISTS submissions (
     id           TEXT PRIMARY KEY,   -- uuid4; the handle task create prints with --async
-    type         TEXT NOT NULL REFERENCES types(name),
+    type         TEXT NOT NULL,
     cwd          TEXT NOT NULL,
     uid          INTEGER NOT NULL DEFAULT -1,  -- the submitter, from the socket's peer credentials (8.0)
     user         TEXT NOT NULL DEFAULT '',     -- that uid's name at submission time, resolved by the daemon
@@ -188,10 +196,10 @@ CREATE TABLE IF NOT EXISTS submissions (
 );
 
 CREATE TABLE IF NOT EXISTS tasks (
-    rowid            INTEGER PRIMARY KEY,          -- internal only
+    rowid            INTEGER PRIMARY KEY AUTOINCREMENT, -- internal only
     id               TEXT    NOT NULL UNIQUE,      -- uuid4, hex with dashes; the only identity
     submission       TEXT    NOT NULL REFERENCES submissions(id),
-    type             TEXT    NOT NULL REFERENCES types(name),
+    type             TEXT    NOT NULL,
     args             TEXT    NOT NULL,             -- JSON array of strings
     cwd              TEXT    NOT NULL,             -- absolute
     state            TEXT    NOT NULL,             -- see model.State
@@ -202,6 +210,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     log              TEXT,                         -- path of the most recent run's log
     cancel_requested INTEGER NOT NULL DEFAULT 0,
     solo             INTEGER NOT NULL DEFAULT 0,  -- 1: never batch this task
+    uid              INTEGER NOT NULL DEFAULT -1, -- the owner, copied from the submission
     submitted_at     TEXT    NOT NULL,
     started_at       TEXT,
     finished_at      TEXT
@@ -234,6 +243,21 @@ Notes on the schema:
 - **`priority` is copied onto the task** at submit time so the queue query is
   a single index scan with no join. `type create --replace` updates pending
   tasks' priority in the same transaction so the copy never goes stale.
+- **`uid` is on types and tasks, not only submissions.** A type's owner is
+  whoever created it; a task's owner is its submitter, copied at submit time
+  for the same reason as priority: the batch query and the scoped Store
+  queries (8.0) match on it without a join, and a row carries its owner
+  wherever it goes. `-1` means no owner was recorded, which the policy treats
+  as belonging to nobody.
+- **Type names belong to a uid.** `(uid, name)` is the key, so two accounts
+  may each define `transcribe`. A submission resolves its type under its
+  submitter's uid, and the scheduler resolves it under the daemon's uid.
+  The name-only foreign keys from submissions and tasks to types are dropped
+  by choice, not necessity: SQLite would accept `FOREIGN KEY (uid, type)
+  REFERENCES types(uid, name)`, but a type that vanishes under a pending task
+  is already a handled case (7.4, exit 126) and ownership is checked at
+  submission and at launch, so the constraint would buy nothing. The
+  task-to-submission foreign key remains.
 - **`rowid` is the tie-breaker** for submission order. It is monotonic within
   a database as long as we never delete the highest row and reuse it, which
   SQLite only does if `AUTOINCREMENT` is absent and the max row is deleted. Use
@@ -246,8 +270,13 @@ Notes on the schema:
 - **`exit_code` and `signal`** are separate columns. `Popen.returncode` is
   negative for a signal; the runner splits it into the two columns so status
   can print `signal=TERM` without decoding.
-- **Schema versioning:** `meta.schema_version`. Version 1 ships; a future
-  version runs an in-process migration on open. Refuse to open a newer schema.
+- **Schema versioning:** `meta.schema_version`. Version 4 is current:
+  version 2 added `uid` and `user` to submissions, version 3 added `uid` to
+  types and tasks, and version 4 changed the type key to `(uid, name)`.
+  Version 4 rebuilds the referenced tables transactionally and copies named
+  columns to preserve IDs and owners across old physical column orders.
+  Older databases are migrated forward in process on open, with `-1` for
+  every owner column they lacked; a newer schema is refused.
 
 ### 4.2 Connection handling
 
@@ -502,7 +531,7 @@ Usage:
 Options:
     -t                  Echo each command line to stderr as it starts.
     --db=<path>         SQLite database [default: from BACKLOG_DB or the data dir].
-    --listen=<path>     Socket the `backlog` CLI connects to [default: BACKLOG_SOCKET or the runtime dir].
+    --listen=<path>     Socket the `backlog` CLI connects to [default: BACKLOG_SOCKET or the private data dir].
     --poll=<seconds>    Seconds between scheduler passes [default: 1].
     --socket=<path>     reserved socket; passed through to the SDK.
     --kill-grace=<seconds>
@@ -518,7 +547,8 @@ Options:
    the fd open for the process lifetime; the OS releases it on any exit,
    including a crash.
 3. Open the database, apply schema, check version.
-4. Startup sweep in one transaction: every `in_progress` task becomes
+4. Startup sweep in one transaction: each `in_progress` task owned by the
+   daemon's uid becomes
    `failure` with `exit_code NULL`, `signal NULL`, `pid NULL`,
    `finished_at now`, and a line is appended to each affected task's `log`
    file: `backlogd: orphaned by daemon restart`.
@@ -529,8 +559,7 @@ There is no startup probe of `reserved`. The SDK has no public status call
 (`_query_status` is private), and the first launch attempt surfaces
 `DaemonNotRunningError` anyway, which is fatal (7.4). With an empty queue a
 missing `reserved` goes unnoticed until work arrives, which is harmless. If
-operators want an early warning, `reserve-status --json` is the documented
-tool and a service unit can run it as a pre-start check.
+you want an early warning, `reserve-status --json` is the documented tool.
 
 ### 7.3 Functional core, imperative shell
 
@@ -614,7 +643,7 @@ capacity came back.
 
 ```sql
 SELECT * FROM tasks
-WHERE state = 'pending'
+WHERE state = 'pending' AND uid = :uid
 ORDER BY priority DESC, rowid ASC
 LIMIT 1;
 ```
@@ -623,7 +652,7 @@ then, for the batch:
 
 ```sql
 SELECT * FROM tasks
-WHERE state = 'pending' AND type = ? AND cwd = ? AND rowid > ?
+WHERE state = 'pending' AND type = ? AND cwd = ? AND uid = ? AND rowid > ?
 ORDER BY priority DESC, rowid ASC
 LIMIT ?;          -- tasks_per_invocation - 1, or no LIMIT with -m
 ```
@@ -631,6 +660,11 @@ LIMIT ?;          -- tasks_per_invocation - 1, or no LIMIT with -m
 **Decision:** batch-mates must share the head's `priority` too, otherwise a
 high-priority head could sweep up low-priority tasks ahead of other
 high-priority work. Add `AND priority = ?` to the second query.
+
+**Decision:** the head, type, mates, claim, completion, failure, cancellation
+checks and startup sweep all use the daemon's uid. Foreign and legacy rows
+remain untouched. A batch is one process with one identity, so its members
+must have one owner; the launch policy (8.0) then checks the batch again.
 
 **Solo tasks.** If the head has `solo = 1`, the batch is the head alone and
 the second query is skipped. The second query also carries `AND solo = 0`,
@@ -661,7 +695,7 @@ keeps the invariant that a running process always corresponds to
 | Step | Event or command | On failure |
 |------|------------------|------------|
 | 1 | shell reads the view: head, type, mates | nothing |
-| 2 | `update` on `Tick`: `select_batch` applies 6.4 and `fit_batch` | head alone too big or type gone: `FailPending(126)`; the resulting `PendingFailed` tries the next head |
+| 2 | `update` on `Tick`: `select_batch` applies the policy (8.0), 6.4 and `fit_batch` | type gone or not owned by the daemon, an inconsistent task owner, or head alone too big: `FailPending(126)`; the resulting `PendingFailed` tries the next owned head |
 | 3 | command `ReserveAndSpawn`: `runner.launch` enters `with Reservation(...)` | `ReservationError` (not daemon-gone): event `Refused`, wait for a tick or a child exit. `DaemonNotRunningError`: event `ReservedGone`, fatal (7.7) |
 | 4 | open log, `reservation.popen(...)` | `FileNotFoundError`: event `SpawnFailed(127)`. `PermissionError`/`OSError`: `SpawnFailed(126)` |
 | 5 | leave the `with`; event `Launched(batch, pid, log)` | nothing; the child now holds the only lease copy |
@@ -749,8 +783,12 @@ current rows for that batch:
 after one the daemon's ledger is empty while our children still occupy
 hardware, and the next launch would collide. Since `backlogd` delegates every
 task lease to its child, it holds nothing it could `check()`. So at startup
-it acquires one **sentinel** reservation, `Reservation("backlogd", DeviceConstraint("cpu"))`
-with no RAM or compute, and keeps that one open for its lifetime. The shell
+it acquires one **sentinel** reservation, `Reservation("backlogd", DeviceConstraint())`,
+with no device type, RAM or compute, and keeps that one open for its lifetime.
+The constraint names no type because the sentinel wants no hardware, only a
+lease to watch: a `reserved` configured with GPUs alone has no `cpu` device
+and refuses `DeviceConstraint("cpu")`, which is how the first GPU host found
+this out. The shell
 calls `check()` on it at every wakeup. `ReservationExpiredError` becomes the
 event `SentinelExpired`, which is fatal: go to 7.7 with exit code 1. The sentinel is the only `check()` call in the
 program; task leases are never checked, since the child's exit releases them
@@ -808,10 +846,11 @@ reads on its behalf. Three reasons, in order of weight:
 
 1. **Identity is a kernel fact.** The daemon reads the caller's uid with
    `SO_PEERCRED` (Linux) or `LOCAL_PEERCRED` (macOS) from the accepted
-   socket and records it on the submission, with the name resolved from the
-   passwd database by the daemon. The CLI cannot send a uid; the method does
-   not take one. Self-reported identity is wrong for accounting and for any
-   future per-user execution scheme, and this removes it entirely.
+   socket and records it as the owner of every type and submission the
+   caller creates, with the name resolved from the passwd database by the
+   daemon. The CLI cannot send a uid; the methods do not take one.
+   Self-reported identity is wrong for accounting and wrong as the basis of
+   any execution policy, and this removes it entirely.
 2. **One writer.** Nothing but the daemon touches the database or the logs,
    so they are `0700`/`0600` under the daemon's account and there is no
    shared-sqlite permission story (WAL readers need write access to `-shm`,
@@ -825,8 +864,12 @@ small set of methods (`get_type`, `put_type`, `create_submission`, `tasks`,
 `cancel`, `clear`, `resubmit`, `read_logs`, ...). `store.LocalStore`
 implements them on the daemon side over `db` and the logs directory;
 `client.Client` implements them over the socket by forwarding the method name
-and arguments. `create_submission` on `LocalStore` takes the uid from the
-connection, so a client calling it with `uid=` gets a `TypeError` back.
+and arguments. `create_submission` and `put_type` on `LocalStore` take the
+owner's uid from the connection, so a client calling with `uid=` gets a
+`TypeError` back, and every `LocalStore` method passes that uid down to `db`
+so a caller sees and touches only its own types, submissions and tasks. A
+submission re-reads its type under that uid inside the write transaction;
+the client-supplied `Type` cannot designate a foreign type or set priority.
 
 **Wire format** (`protocol.py`): newline-delimited JSON over a stream socket.
 Request `{"id", "v", "method", "args", "kwargs"}`, response `{"id", "result"}`
@@ -844,12 +887,46 @@ the listening socket and every client connection. Requests are served inside
 `_wait`, synchronously, as the CLI used to serve itself against the database;
 the `Tick` that follows every wakeup lets the machine see what changed, which
 also means a submission launches at once instead of on the next poll. A
-client that connects and sends nothing costs one fd and no time.
+client that connects and sends nothing costs one fd and no time. None of
+these descriptors reach a task: the listening socket, accepted connections,
+the lock and the SQLite handle are all close-on-exec (Python's default for
+sockets and `os.open`, SQLite's `O_CLOEXEC`), and `Reservation.popen` passes
+only the lease. A task that could answer the CLI or outlive the lock would be
+a hole in the single-user boundary, so the tests pin the flag.
 
-**Access control** is not in this layer yet. Every member of the socket's
-group may call every method on every task. Per-caller rules (your own tasks
-only, an admin group) are a small addition on `LocalStore` once the uid is
-there, which it now is.
+**The single-user policy** (`policy.py`) is the first and so far only
+access rule, written as pure functions so it is tested without a socket, a
+database or a process, and applied at four points:
+
+0. *Startup*, in `daemon.main`: `policy.startup_refusal(daemon_uid)` must
+   return nothing before any file is touched. Root is refused: every task
+   would run as root, and root passes every ownership check below, so the
+   rest of the policy would be decoration. Nothing in the design needs root.
+1. *Admission*, in `server.Listener._accept`: `policy.admits(peer_uid,
+   daemon_uid)` is true only for the daemon's own uid. Anyone else is closed
+   before a byte is read, and the daemon logs who it was. The socket is
+   `0600` as well, so in practice another user never gets that far.
+   The CLI independently checks the server's kernel-reported uid before
+   sending its request: `policy.server_refusal(server_uid, client_uid)`,
+   the mirror of `admits`.
+2. *Scope*, in `store.LocalStore` and the daemon's database access: every
+   request and every scheduler read or state transition carries the daemon's
+   uid. Rows with another owner, or with none, are invisible to the caller
+   and are neither selected nor modified by the daemon, even during startup.
+3. *Launch*, in `machine.select_batch`: `policy.launch_refusal(batch, type,
+   daemon_uid)` must return nothing before a `ReserveAndSpawn` is issued. A
+   selected type or task with an inconsistent owner fails with
+   `FailPending(126)` and a note saying whose it was. A daemon pointed at a
+   database it did not write sees no foreign work and leaves it untouched.
+   The shell never decides; it performs and logs.
+
+`policy.daemon_uid()` is the one source of who the daemon is; the shell asks
+it once at startup and puts the answer on the `Machine`, the `LocalStore`, and
+every `paths` check, which compare against a uid they are handed and never
+ask the operating system themselves. The CLI asks the same function for the
+uid its daemon must have. Any later policy
+(several users on one queue, an administrator role) is a change to this
+module and its call sites, and is deliberately not designed here.
 
 ### 8.1 docopt document
 
@@ -866,6 +943,12 @@ checked against docopt-ng 0.9.0 before writing this:
 - Single-letter options with values (`-N 2`, `-n 20`, `-a file`) parse
   wherever they appear relative to the positionals, so `type create name
   reqs -N 2` and `type create -N 2 name reqs` are both fine.
+- A required `-- <script>...` also works, checked later against the same
+  docopt-ng: `type create t reqs -- sh -c 'echo --priority $1' -- {}` yields
+  the five script tokens verbatim, including the script's own `--priority`
+  and its second `--`, and `type create t reqs` or a bare trailing `--` is
+  a usage error. The CLI once split the script off before calling docopt
+  and the usage line could not show it, which confused the first user.
 
 The `-- <script>` tail of `type create` is still split off before docopt
 sees it, the way `reserve` does, so a script that itself contains `--` or
@@ -881,7 +964,7 @@ positional could begin with a dash, `[--]` precedes it.
 backlog
 
 Usage:
-    backlog type create [--replace] [--priority=<p>] [-N <k>] [-n <k> | -m] [--venv=<dir>] <name> <requirements>
+    backlog type create [--replace] [--priority=<p>] [-N <k>] [-n <k> | -m] [--venv=<dir>] <name> <requirements> -- <script>...
     backlog type list
     backlog type show <name>
     backlog task create [--async] [--dry-run] [--null] [-a <file>] [--colsep=<regex>] <type> [--] [<args>...]
@@ -897,10 +980,8 @@ Usage:
     backlog (-h | --help)
     backlog --version
 
-Append -- <script...> to `type create`.
-
 Options:
-    --socket=<path>     backlogd's socket [default: BACKLOG_SOCKET, then the machine-wide or per-user runtime socket].
+    --socket=<path>     backlogd's socket [default: BACKLOG_SOCKET, then <data dir>/backlogd.sock].
     --replace           Replace an existing type instead of failing.
     --priority=<p>      Integer priority, higher first [default: 0].
     -N <k>              Arguments per task. Defaults to the highest {N} in the script, or 1.
@@ -1103,82 +1184,21 @@ so output pipes cleanly into `grep` and `awk`. Short ids are the first eight
 characters of the UUID. `progress(done, total)` renders the
 `[  7/100]` prefix the watcher uses, zero-padded to the width of `total`.
 
-## 10. Service files (`deploy/`) and INSTALL.md
+## 10. Running the daemon, and INSTALL.md
 
-The deployment story mirrors reserved's own: checked-in systemd units for a
-machine-wide service and a per-user service, a script that renders the
-launchd plist with absolute paths, and an `INSTALL.md` with install, verify,
-upgrade and remove steps per platform. The scope rule is in section 3: on
-shared hardware, one machine-wide `backlogd` and one queue.
+There are no service files. `backlogd` is started in a terminal, as the user,
+and lives as long as that terminal (or the `tmux`, `screen` or `nohup` around
+it). INSTALL.md has the install, run, verify, upgrade and remove steps.
 
-**systemd system unit** (`deploy/systemd/system/backlogd.service`, installed
-to `/etc/systemd/system/`): `User=backlog`, `Group=gpu-users`, `UMask=0077`,
-`StateDirectory=backlog` with `StateDirectoryMode=0700`,
-`RuntimeDirectory=backlog` with `RuntimeDirectoryMode=0750`, and explicit
-`Environment=BACKLOG_HOME=/var/lib/backlog`,
-`Environment=BACKLOG_SOCKET=/run/backlog/backlogd.sock` and
-`Environment=RESERVED_SOCKET=/var/run/reserved.sock`. The database and logs
-are the daemon's alone; the socket is `0660 backlog:gpu-users`, so members of
-`gpu-users` may submit, and the daemon records each submitter's uid from the
-kernel (8.0). Every task runs as `backlog`. **The daemon must never be
-privileged**: it execs arbitrary command lines from that database, so root or
-`CAP_SETUID` in `backlogd` would hand root to every submitter. Whether and
-how tasks might run under the submitter's identity is an open decision (the
-candidates discussed: keep running as `backlog`; an unprivileged scheduler
-plus a per-user worker agent; a privileged launcher, which is ruled out). The
-recorded uid is what any of them keys on.
-
-**systemd user unit** (`deploy/systemd/user/backlogd.service`, installed to
-`~/.config/systemd/user/`):
-
-```
-[Unit]
-Description=backlog task daemon
-Wants=reserved.socket
-After=reserved.socket
-StartLimitIntervalSec=0
-
-[Service]
-Type=simple
-ExecStart="%h/.local/share/backlog/venv/bin/python" -m backlog.daemon
-#Environment=RESERVED_SOCKET=/var/run/reserved.sock
-#Environment=PATH=...
-Restart=on-failure
-RestartSec=5
-KillMode=mixed
-TimeoutStopSec=30
-
-[Install]
-WantedBy=default.target
-```
-
-`Wants=reserved.socket`, not `Requires=reserved.service`: the per-user
-reserved is socket-activated and its service may legitimately be inactive.
-`StartLimitIntervalSec=0` matters because `backlogd` exits 1 every time
-`reserved` goes away; with systemd's default rate limit, a `reserved` that
-takes longer than five retries to come back would leave `backlogd` parked in
-the failed state. `KillMode=mixed` sends `SIGTERM` to the daemon only, then
-`SIGKILL` to the whole cgroup after the timeout, which matches our shutdown
-sequence (7.7) with `--kill-grace` 10 and room to spare.
-
-**launchd agent**: `deploy/launchd/render_agent.py --venv DIR [--socket PATH] [--env K=V ...]`
-prints the plist to stdout with `ProgramArguments` of the venv's python and
-`-m backlog.daemon`, `RunAtLoad`, `KeepAlive {SuccessfulExit: false}`,
-`ThrottleInterval 5`, `ExitTimeOut 30`, stdout and stderr to
-`~/Library/Logs/backlogd.log`, and `EnvironmentVariables` carrying
-`RESERVED_SOCKET` and any `--env`. Rendering rather than shipping a static
-plist is what reserved does, and for the same reason: absolute paths and XML
-escaping for home directories with spaces or `&`. launchd signals only the
-daemon, so the daemon's own shutdown is what cleans up children on macOS.
-
-`tests/test_deploy.py` checks the renderer's output (paths, escaping, the
-`KeepAlive` shape, `plutil -lint` where available) and that both units carry
-the lines above that are easy to lose in an edit. `tests/test_paths.py`
-covers data-dir and socket discovery order, the private permission modes,
-and the schema migration from version 1. `tests/test_protocol.py` covers the
-wire format round trip, `peer_uid` on a socketpair, the server's dispatch
-(uid injection, a client that tries to pass `uid=`, unknown methods, bad
-lines) and the client against a real `Listener`.
+**Decision: no systemd units or launchd agents until the security story
+supports them.** An earlier revision shipped a machine-wide system unit, a
+per-user user unit and a launchd plist renderer. The machine-wide one implied
+a shared queue, which the single-user policy (8.0) rules out; the per-user
+ones were written against that shared-queue model, and a managed service
+that outlives the login session raises questions (who may start it, what
+environment its tasks inherit, lingering) that we have not answered. They
+come back one at a time, each with its own review, when the project needs
+them.
 
 ## 11. Tests
 
@@ -1269,6 +1289,20 @@ refuses the lock; `--venv` sets `VIRTUAL_ENV` and `PATH` for the child. The
 suite takes about twenty seconds and runs by default; the `slow` marker is
 for deselecting it.
 
+**`test_paths.py`**: data-dir and socket discovery order, the private
+permission modes, and the schema migration from version 1 (owner columns
+arrive as "no owner").
+
+**`test_protocol.py`**: the wire format round trip, `peer_uid` on a
+socketpair, the server's dispatch (uid injection, a client that tries to pass
+`uid=`, unknown methods, bad lines), the client against a real `Listener`,
+and that the real listener's socket is `0600`.
+
+**`test_policy.py`**: the policy's pure functions. `admits` for the daemon's
+own uid, another uid, root and the no-owner value; `launch_refusal` for a
+batch and type the daemon owns, a foreign or unowned task, a foreign or
+unowned type, and a daemon with no uid.
+
 ## 12. Milestones
 
 Each milestone is mergeable on its own and ends with its tests green.
@@ -1315,8 +1349,9 @@ relevant milestone.
    already there and only the CLI changes. Leaving it out of v1.
 2. **The sentinel reservation** (7.6) assumes `reserved` accepts a
    constraint with no RAM or compute. **Confirmed** against reserved 0.1.0:
-   `Reservation("backlogd", DeviceConstraint("cpu"))` is granted as a
-   zero-size allocation and `check()` works on it. The fallback (keeping a
+   `Reservation("backlogd", DeviceConstraint())` is granted as a zero-size
+   allocation on whatever device exists and `check()` works on it. It must
+   not name a type: a GPU-only `reserved` has no `cpu` device. The fallback (keeping a
    copy of each task lease) is no longer needed.
 3. **Log retention.** `task clear` deletes logs (8.2). If logs should
    outlive their rows, drop that rule and add a `backlog logs prune` later.

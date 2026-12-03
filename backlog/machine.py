@@ -13,7 +13,7 @@ import signal as _signal
 from dataclasses import dataclass, field, replace
 from typing import Mapping, Union
 
-from backlog import script
+from backlog import policy, script
 from backlog.model import State as TaskState
 from backlog.model import Task, Type
 
@@ -190,6 +190,9 @@ class Machine:
     # to fit under (None: the OS value). The shell fills these in at startup.
     env: Mapping[str, str] = field(default_factory=dict)
     arg_limit: int | None = None
+    # Who the daemon is, and so who every task runs as. The shell fills this in
+    # at startup from policy.daemon_uid(); until then nothing is allowed to run.
+    uid: int = -1
 
 
 Result = tuple[Machine, list[Command]]
@@ -226,8 +229,12 @@ def mates_limit(head: Task | None, t: Type | None) -> int:
     return -1 if per is None else per - 1
 
 
-def select_batch(view: View, env: Mapping[str, str] = {}, arg_limit: int | None = None) -> tuple[Type, Batch] | FailPending | None:
-    """What to launch next, or why the head cannot run (PLAN 6.4, 7.4)."""
+def select_batch(
+    view: View, env: Mapping[str, str] = {}, arg_limit: int | None = None, uid: int = -1,
+) -> tuple[Type, Batch] | FailPending | None:
+    """What to launch next, or why the head cannot run (PLAN 6.4, 7.4).
+    The single-user policy is applied here: a batch runs only if its type and
+    every task in it belong to `uid`, the daemon's own identity."""
     head, t = view.head, view.head_type
     if head is None:
         return None
@@ -237,6 +244,9 @@ def select_batch(view: View, env: Mapping[str, str] = {}, arg_limit: int | None 
     per = t.tasks_per_invocation()
     mates = view.mates if per is None else view.mates[: per - 1]
     batch = (head, *mates)
+    refusal = policy.launch_refusal(batch, t, uid)
+    if refusal:
+        return FailPending(batch, 126, note=refusal)
     if not script.fits(parsed, [head.args], dict(env), arg_limit):
         return FailPending((head,), 126, note="arguments exceed ARG_MAX even alone")
     n = script.fit_batch(parsed, [x.args for x in batch], dict(env), arg_limit)
@@ -254,7 +264,7 @@ def _with(m: Mapping[int, Running], r: Running) -> dict[int, Running]:
 def _maybe_launch(s: Machine, view: View) -> Result:
     if s.stopping or s.launching or s.refused:
         return s, []
-    choice = select_batch(view, s.env, s.arg_limit)
+    choice = select_batch(view, s.env, s.arg_limit, s.uid)
     if choice is None:
         return s, []
     if isinstance(choice, FailPending):

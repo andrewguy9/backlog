@@ -16,14 +16,16 @@ from backlog.model import State, Task
 from tests.conftest import make_type
 
 _ids = itertools.count(1)
+ME = 1000  # the daemon's uid; tasks and types default to it so only the policy tests say otherwise
 
 
-def task(args=("x",), rowid=None, state=State.PENDING, cancel=False, solo=False, type="t", cwd="/", priority=0):
+def task(args=("x",), rowid=None, state=State.PENDING, cancel=False, solo=False, type="t", cwd="/", priority=0,
+         uid=ME):
     n = next(_ids) if rowid is None else rowid
     return Task(
         rowid=n, id=f"{n:08x}-0000-0000-0000-000000000000", submission="s", type=type, args=list(args), cwd=cwd,
         state=state, priority=priority, exit_code=None, signal=None, pid=None, log=None, cancel_requested=cancel,
-        solo=solo, submitted_at="", started_at=None, finished_at=None,
+        solo=solo, submitted_at="", started_at=None, finished_at=None, uid=uid,
     )
 
 
@@ -45,9 +47,9 @@ def no(cmds, kind):
     assert not [c for c in cmds if isinstance(c, kind)], cmds
 
 
-T = make_type("t", script=("echo", "{}"), max_args=3)
+T = make_type("t", script=("echo", "{}"), max_args=3, uid=ME)
 GRACE = 10.0
-S0 = Machine(kill_grace=GRACE)
+S0 = Machine(kill_grace=GRACE, uid=ME)
 
 # ------------------------------------------------------------------ launching
 
@@ -67,7 +69,7 @@ def test_tick_launches_head_with_mates_up_to_max_args():
 
 
 def test_fill_mode_takes_every_mate():
-    t = make_type("t", script=("echo", "{}"), fill=True)
+    t = make_type("t", script=("echo", "{}"), fill=True, uid=ME)
     h, mates = task(), tuple(task() for _ in range(20))
     _, cmds = update(S0, View(head=h, head_type=t, mates=mates), Tick(), 0.0)
     assert only(cmds, ReserveAndSpawn).batch == (h, *mates)
@@ -120,6 +122,39 @@ def test_missing_type_fails_head_126():
     _, cmds = update(S0, View(head=h, head_type=None), Tick(), 0.0)
     fp = only(cmds, FailPending)
     assert (fp.batch, fp.exit_code, fp.log_path) == ((h,), 126, None) and "no longer exists" in fp.note
+    no(cmds, ReserveAndSpawn)
+
+
+def test_foreign_head_fails_126_and_the_queue_moves_on():
+    h, nxt = task(uid=ME + 1), task()
+    s, cmds = update(S0, View(head=h, head_type=T), Tick(), 0.0)
+    fp = only(cmds, FailPending)
+    assert (fp.batch, fp.exit_code) == ((h,), 126) and f"submitted by uid {ME + 1}" in fp.note
+    no(cmds, ReserveAndSpawn)
+    s, cmds = update(s, View(head=nxt, head_type=T), PendingFailed((h,)), 0.0)
+    assert cmds == [ReserveAndSpawn(T, (nxt,))]
+
+
+def test_foreign_type_fails_the_whole_batch_126():
+    h, a = task(), task()
+    theirs = replace(T, uid=ME + 1)
+    _, cmds = update(S0, View(head=h, head_type=theirs, mates=(a,)), Tick(), 0.0)
+    fp = only(cmds, FailPending)
+    assert (fp.batch, fp.exit_code) == ((h, a), 126) and "owned by uid" in fp.note
+    no(cmds, ReserveAndSpawn)
+
+
+def test_a_foreign_mate_fails_the_batch_rather_than_running_it():
+    h, a = task(), task(uid=-1)
+    _, cmds = update(S0, View(head=h, head_type=T, mates=(a,)), Tick(), 0.0)
+    assert only(cmds, FailPending).exit_code == 126 and f"task {a.id[:8]}" in only(cmds, FailPending).note
+    no(cmds, ReserveAndSpawn)
+
+
+def test_a_machine_without_a_uid_runs_nothing():
+    h = task(uid=-1)
+    _, cmds = update(Machine(kill_grace=GRACE), View(head=h, head_type=replace(T, uid=-1)), Tick(), 0.0)
+    assert "no uid" in only(cmds, FailPending).note
     no(cmds, ReserveAndSpawn)
 
 
@@ -310,7 +345,7 @@ def test_mates_limit_is_one_batch():
 def test_select_batch_respects_solo_via_view():
     """The view carries no mates for a solo head; select_batch trusts it."""
     h = task(solo=True)
-    assert m.select_batch(View(head=h, head_type=T)) == (T, (h,))
+    assert m.select_batch(View(head=h, head_type=T), uid=ME) == (T, (h,))
 
 
 def test_outcomes_helper_direct():

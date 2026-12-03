@@ -28,7 +28,9 @@ class SpawnFailure:
 
 def open_log(dbpath: str, head: Task, tag: str, argv: list[str], note: str | None = None) -> tuple[IO[bytes], str]:
     path = paths.log_path(dbpath, head.id, tag)
-    f = open(path, "wb")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    os.fchmod(fd, 0o600)
+    f = os.fdopen(fd, "wb")
     if argv:
         f.write((shlex.join(argv) + "\n").encode("utf-8", "surrogateescape"))
     if note:
@@ -95,7 +97,12 @@ def _spawn_failed(log: IO[bytes], provisional: str, code: int, note: str) -> Spa
 
 
 def sentinel(socket_path: str | None = None):
-    """One zero-size reservation held for the daemon's lifetime (PLAN 7.6)."""
+    """One zero-size reservation held for the daemon's lifetime (PLAN 7.6).
+
+    No device type: the sentinel exists to notice a `reserved` restart, not to
+    use hardware, so any device will do and asking for zero of it costs the
+    host nothing. A `reserved` that only knows GPUs has no `cpu` device and
+    would refuse a typed constraint."""
     from reserved import sdk
 
-    return sdk.Reservation("backlogd", sdk.DeviceConstraint("cpu"), socket_path=socket_path)
+    return sdk.Reservation("backlogd", sdk.DeviceConstraint(), socket_path=socket_path)
