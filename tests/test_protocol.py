@@ -86,25 +86,14 @@ def test_listener_rejects_public_socket_directory(tmp_path):
         server.Listener(None, str(public / "backlogd.sock"))
 
 
-def test_client_rejects_another_uid_before_sending(monkeypatch):
-    class FakeSocket:
-        closed = False
-
-        def connect(self, path):
-            assert path == "someone.sock"
-
-        def close(self):
-            self.closed = True
-
-        def sendall(self, data):
-            raise AssertionError("client sent a request to the wrong uid")
-
-    sock = FakeSocket()
-    monkeypatch.setattr(client.socket, "socket", lambda *args: sock)
-    monkeypatch.setattr(client.protocol, "peer_uid", lambda _: os.geteuid() + 1)
-    with pytest.raises(client.DaemonNotRunning, match="expected uid"):
-        client.Client("someone.sock")
-    assert sock.closed
+def test_client_side_peer_uid_names_the_listener(served):
+    """The CLI's server check (policy.server_refusal) rests on one kernel fact:
+    the connecting side of a Unix socket can read the listener's credentials.
+    Linux reports the uid that called listen(); macOS reports the peer's xucred.
+    Check it on a real socket. The decision itself is tested in test_policy."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.connect("b.sock")
+        assert protocol.peer_uid(s) == os.getuid()
 
 
 def test_client_without_daemon(tmp_path, monkeypatch):
