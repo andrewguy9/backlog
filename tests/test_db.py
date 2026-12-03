@@ -155,7 +155,7 @@ def test_submission_requires_an_owned_type_and_uses_its_saved_priority(conn):
     assert db.tasks(conn, BySubmission(sid), uid=101)[0].priority == 3
 
 
-def test_daemon_reads_and_mutations_leave_foreign_jobs_alone(conn, tmp_path, monkeypatch):
+def test_daemon_reads_and_mutations_leave_foreign_jobs_alone(conn, tmp_path):
     db.put_type(conn, make_type("mine", priority=1), False, uid=101)
     db.put_type(conn, make_type("theirs", priority=10), False, uid=202)
     mine = db.create_submission(conn, make_type("mine"), "/a", [["active"], ["pending"]], uid=101)
@@ -165,8 +165,7 @@ def test_daemon_reads_and_mutations_leave_foreign_jobs_alone(conn, tmp_path, mon
     assert db.try_claim(conn, [my_active], 1, "/mine.log", uid=101)
     assert db.try_claim(conn, [their_active], 2, "/theirs.log", uid=202)
 
-    monkeypatch.setattr(daemon.policy, "daemon_uid", lambda: 101)
-    shell = daemon.Shell(conn, str(tmp_path / "backlog.db"))
+    shell = daemon.Shell(conn, str(tmp_path / "backlog.db"), uid=101)
     view = shell.view()
     assert view.head.id == my_pending.id
     assert view.head_type.name == "mine"

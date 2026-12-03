@@ -58,12 +58,16 @@ class _Exit(Exception):
 
 class Shell:
     def __init__(
-        self, conn, dbpath: str, *, listen: str | None = None, socket_path: str | None = None, trace: bool = False,
-        poll: float = 1.0, kill_grace: float = KILL_GRACE, err: IO[str] | None = None,
+        self, conn, dbpath: str, *, uid: int, listen: str | None = None, socket_path: str | None = None,
+        trace: bool = False, poll: float = 1.0, kill_grace: float = KILL_GRACE, err: IO[str] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        """`uid` is who this daemon is, and so whose rows it schedules and whose
+        identity its tasks run with. main() asks policy.daemon_uid() once and
+        passes it in; nothing below asks again."""
         self.conn = conn
         self.dbpath = dbpath
+        self.uid = uid
         self.listen = listen
         self.listener: server.Listener | None = None
         self.socket_path = socket_path
@@ -71,7 +75,7 @@ class Shell:
         self.poll = poll
         self.clock = clock
         self.err = err or sys.stderr
-        self.state = Machine(kill_grace=kill_grace, env=dict(os.environ), uid=policy.daemon_uid())
+        self.state = Machine(kill_grace=kill_grace, env=dict(os.environ), uid=uid)
         self.children: dict[int, runner.Spawned] = {}
         self.stop_flag = False
         self.stop_sent = False
@@ -189,7 +193,7 @@ class Shell:
         with runner.sentinel(self.socket_path) as sentinel:
             wake = self._install_signals()
             if self.listen:
-                self.listener = server.Listener(server.Server(store.LocalStore(self.conn, self.dbpath, policy.daemon_uid())), self.listen, log=self.log)
+                self.listener = server.Listener(server.Server(store.LocalStore(self.conn, self.dbpath, self.uid)), self.listen, log=self.log)
             try:
                 while True:
                     for ev in self.events(sentinel):
@@ -286,8 +290,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     conn = db.open_db(dbpath)
     shell = Shell(
-        conn, dbpath, listen=paths.socket_path(args["--listen"]), socket_path=args["--socket"], trace=bool(args["-t"]),
-        poll=poll, kill_grace=kill_grace,
+        conn, dbpath, uid=policy.daemon_uid(), listen=paths.socket_path(args["--listen"]), socket_path=args["--socket"],
+        trace=bool(args["-t"]), poll=poll, kill_grace=kill_grace,
     )
     shell.sweep()
     try:
