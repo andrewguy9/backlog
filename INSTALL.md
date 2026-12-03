@@ -139,10 +139,27 @@ daemon's uid and have no group or other access; existing database, lock, and
 SQLite journal files must be regular files owned by that uid with no group or
 other access. Writable parent directories also fail unless they use the sticky
 bit and belong to root or the daemon's uid. The socket directory has the same
-directory requirement, even
-for an explicit `BACKLOG_SOCKET` or `--listen`. Correct permissions before
-starting (`chmod 700 <data-dir> <data-dir>/logs` and `chmod 600` on state files).
-Use a separate private socket directory if the database is elsewhere.
+directory requirement, even for an explicit `BACKLOG_SOCKET` or `--listen`.
+Correct permissions before starting (`chmod 700 <data-dir> <data-dir>/logs`
+and `chmod 600` on state files). Use a separate private socket directory if
+the database is elsewhere.
+
+**Network home directories.** On shared machines the home directory is often
+NFS or another network filesystem, and the defaults above put the database,
+the lock and the socket in it. SQLite's locking and `flock` are unreliable
+over NFS, some servers refuse to create a socket node at all, and a socket
+that does bind is reachable only from the host that bound it, so a second
+`backlogd` on another host sharing that home would see a stale socket and
+replace it. On such a machine export, in both the daemon's shell and yours:
+
+```sh
+export BACKLOG_HOME=/local/disk/$USER/backlog      # any private local directory
+export BACKLOG_SOCKET=$BACKLOG_HOME/backlogd.sock
+```
+
+and create `BACKLOG_HOME` with `install -d -m 0700` as in the install step.
+`backlogd` cannot tell a network filesystem from a local one and does not try;
+it only checks the permissions.
 
 A second queue beside the first, for example to test scripts, is a second
 daemon with its own `BACKLOG_HOME` and `BACKLOG_SOCKET`, and a shell that
