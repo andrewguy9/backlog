@@ -4,10 +4,10 @@ Build the status design in [IDEAS.md](IDEAS.md#3-the-status-screen-backlog-top)
 around an immutable snapshot, a pure screen renderer and a terminal-owning
 event loop. Poll data once a second while servicing keyboard input promptly.
 
-The mock renderer and curses loop below are implemented as a development
-harness. Connecting them to `backlogd`, adding durable outcome history and
-exposing the production `backlog top` command remain implementation steps.
-The harness makes no daemon requests and cannot change or cancel jobs.
+The renderer and curses loop are exposed through `backlog top`. The current
+prototype requires an explicit `--mock` source. Connecting it to `backlogd`
+and adding durable outcome history remain implementation steps. Mock mode
+makes no daemon requests and cannot change or cancel jobs.
 
 ## 1. Keep the three boundaries explicit
 
@@ -21,6 +21,12 @@ The harness makes no daemon requests and cannot change or cancel jobs.
 terminal or clock calls. The resulting `Frame` can be printed as text,
 exported as SVG, or painted by curses. All three use the same cells and style
 identities, so an off-screen test exercises the terminal layout itself.
+
+The existing `backlog.cli:main` console entry point dispatches `top` before
+opening a daemon connection. `backlog/tui/command.py` owns its options and
+defaults to interactive mode. `--format text`, `--format svg` or `--output`
+selects a single off-screen frame. Mock mode loads only standard-library
+dependencies; script parsing is imported when a command needs it.
 
 UI state holds the selected reservation and recipe identities, focused
 table, sort orders, statistics window and details/help visibility. Data
@@ -58,29 +64,32 @@ the recent summary and selection details.
 
 ## 3. Make rendering reproducible before connecting real data
 
-These commands run from the repository root with Python 3.11+ and only the
-standard library. No daemon, GPUs or installed `reserved` package are needed.
+These commands run from the repository root with Python 3.11+. Use the
+installed `backlog` command, or replace `backlog` with `python3 -m backlog`
+to run the same CLI straight from the checkout. Mock mode needs only the
+standard library, with curses for interactive mode. No daemon or GPU access
+is required.
 
 ```sh
 # Inspect an exact static terminal frame.
-python3 -m backlog.tui --mock tests/fixtures/tui/overview.json \
-  --select rsv-a1 --size 100x32
+backlog top --mock tests/fixtures/tui/overview.json \
+  --select rsv-a1 --format text --size 100x32
 
 # Inspect just the captioner's share of the shared GPU.
-python3 -m backlog.tui --mock tests/fixtures/tui/overview.json \
-  --select rsv-b2 --size 80x24
+backlog top --mock tests/fixtures/tui/overview.json \
+  --select rsv-b2 --format text --size 80x24
 
 # Export the same styled cells for visual review.
-python3 -m backlog.tui --mock tests/fixtures/tui/overview.json \
+backlog top --mock tests/fixtures/tui/overview.json \
   --select rsv-shell --size 100x32 --format svg --output /tmp/backlog-top.svg
 
 # Render a disconnected frame without waiting or opening a terminal.
-python3 -m backlog.tui --mock tests/fixtures/tui/replay.json \
-  --select rsv-a1 --frame 3 --age 4 --size 100x32
+backlog top --mock tests/fixtures/tui/replay.json \
+  --select rsv-a1 --format text --frame 3 --age 4 --size 100x32
 
 # Run the actual input/refresh loop with changing mock data.
-python3 -m backlog.tui --mock tests/fixtures/tui/replay.json \
-  --select rsv-a1 --interactive --interval 1 --loop
+backlog top --mock tests/fixtures/tui/replay.json \
+  --select rsv-a1 --interval 1 --loop
 
 # Run the focused tests without optional project dependencies.
 python3 -m unittest tests.test_tui -v
@@ -175,11 +184,13 @@ There is no job-control RPC in this milestone.
    or disconnect, discard the connection and reconnect on the next poll;
    do not reuse a timed-out buffered reader. Preserve the last frame while
    reconnecting and make source shutdown bounded.
-6. **Wire the public commands.** `backlog top` uses the live source and this
-   renderer/loop. `backlog status` prints one snapshot using the same model.
-   Add docopt usage, exit-3 behavior for initial unavailability, README
-   examples and the terminal capability checks. The development harness
-   remains available for reproducing a screen from saved JSON.
+6. **Connect the public commands to live data.** `backlog top` already routes
+   through the existing CLI to this renderer/loop. Use `LiveSource` when
+   `--mock` is absent, add exit-3 behavior for initial daemon unavailability,
+   and add `backlog status` to print one snapshot using the same model.
+   Preserve `top --mock ... --format ...` for reproducing a screen from
+   saved JSON. Until the adapter exists, bare `backlog top` reports that live
+   data is not connected and gives the explicit mock option.
 
 ## 6. Acceptance checks
 

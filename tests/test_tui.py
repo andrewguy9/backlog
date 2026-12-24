@@ -1,12 +1,14 @@
 """Run with python3 -m unittest tests.test_tui; no pytest, daemon or GPU needed."""
 
 import json
+import io
 import os
 import threading
 import unittest
 from dataclasses import replace
 from pathlib import Path
 from xml.etree import ElementTree
+from unittest.mock import patch
 
 from backlog.tui.runtime import MockSource, Poller, Received, Session
 from backlog.tui.snapshot import Outcomes, Snapshot, Window
@@ -113,6 +115,46 @@ class TuiTests(unittest.TestCase):
         self.assertEqual((state.focus, state.selected_recipe), ("queues", "upscale_1080"))
         self.assertTrue(update(state, "q", self.snapshot).quit)
 
+    def test_backlog_top_routes_mock_render_without_connecting_to_daemon(self):
+        from backlog import cli
+
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(cli.client, "Client", side_effect=AssertionError("mock must not connect")):
+            code = cli.main(["top", "--mock", str(FIXTURES/"overview.json"), "--format", "text",
+                             "--select", "rsv-b2"], out=out, err=err)
+        self.assertEqual(code, 0)
+        self.assertEqual(err.getvalue(), "")
+        self.assertIn("selected rsv-b2", out.getvalue())
+        self.assertIn("Tasks/Min", out.getvalue())
+
+    def test_backlog_top_is_interactive_by_default(self):
+        from backlog import cli
+
+        out, stdin = io.StringIO(), io.StringIO()
+        out.isatty = lambda: True
+        stdin.isatty = lambda: True
+        with patch("backlog.tui.command.interactive", return_value=0) as run:
+            code = cli.main(["top", "--mock", str(FIXTURES/"overview.json")], out=out,
+                            err=io.StringIO(), stdin=stdin)
+        self.assertEqual(code, 0)
+        run.assert_called_once()
+
+    def test_backlog_top_help_errors_and_missing_live_adapter(self):
+        from backlog import cli
+
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(cli.main(["top", "--help"], out=out, err=err), 0)
+        self.assertIn("backlog top", out.getvalue())
+        self.assertIn("--mock", out.getvalue())
+        self.assertEqual(err.getvalue(), "")
+        for args, expected, message in ((["top"], 1, "live overview data is not connected"),
+                                        (["top", "--bogus"], 2, "unrecognized arguments"),
+                                        (["top", "--mock", str(FIXTURES/"overview.json")], 2, "requires a TTY")):
+            with self.subTest(args=args):
+                err = io.StringIO()
+                self.assertEqual(cli.main(args, out=io.StringIO(), err=err, stdin=io.StringIO()), expected)
+                self.assertIn(message, err.getvalue())
+
     def test_stale_header_replaces_old_text_and_quit_fits_small_screen(self):
         frame = render(self.snapshot, UiState(), (80, 24), error="offline")
         self.assertEqual("".join(c.char for c in frame.cells[1]).rstrip(), "STALE / DISCONNECTED: offline")
@@ -188,8 +230,8 @@ class TuiTests(unittest.TestCase):
                 baseline = termios.tcgetattr(slave)
                 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
                 process = subprocess.Popen(
-                    [sys.executable, "-m", "backlog.tui", "--mock", str(FIXTURES/"overview.json"),
-                     "--interactive", "--select", "rsv-a1", "--interval", "0.05"],
+                    [sys.executable, "-m", "backlog", "top", "--mock", str(FIXTURES/"overview.json"),
+                     "--select", "rsv-a1", "--interval", "0.05"],
                     cwd=Path(__file__).resolve().parents[1], stdin=slave, stdout=slave, stderr=slave,
                     env={**os.environ, "TERM": "xterm-256color"}, close_fds=True,
                 )

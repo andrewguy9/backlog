@@ -41,6 +41,22 @@ parallel's mechanics do not apply, the equivalent lives elsewhere: `-j`,
 
 The [command reference](#command-reference) explains each option.
 
+## Terminal overview (prototype)
+
+`backlog top` is the live terminal interface. The current prototype uses an
+explicit mock snapshot or replay while the live overview adapter is being
+implemented:
+
+```sh
+backlog top --mock tests/fixtures/tui/replay.json --select rsv-a1 --loop
+```
+
+It opens the TUI directly. For a single off-screen frame, add `--format text`
+or `--format svg`. Run `backlog top --help` for the options. From a source
+checkout, `python3 -m backlog top ...` invokes the same CLI without needing
+to reinstall the console script. See [TUI_PLAN.md](TUI_PLAN.md) for the
+implementation outline and mock fixtures.
+
 ## Example
 
 Say I have a hundred audio files I want to transcribe:
