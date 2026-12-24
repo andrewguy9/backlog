@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "captured_at": "2026-12-23T20:00:06Z",
+  "resources_at": "2026-12-23T20:00:06Z",
+  "host": "trainer1 (mock)",
+  "scheduler": "active",
+  "devices": [
+    {"id":"gpu0","name":"GPU 0","budgets":[{"name":"compute","capacity":100,"unit":""},{"name":"memory","capacity":48,"unit":"GiB"}]},
+    {"id":"gpu1","name":"GPU 1","budgets":[{"name":"compute","capacity":100,"unit":""},{"name":"memory","capacity":48,"unit":"GiB"}]},
+    {"id":"gpu2","name":"GPU 2","budgets":[{"name":"compute","capacity":100,"unit":""},{"name":"memory","capacity":48,"unit":"GiB"}]},
+    {"id":"gpu3","name":"GPU 3","budgets":[{"name":"compute","capacity":100,"unit":""},{"name":"memory","capacity":48,"unit":"GiB"}]}
+  ],
+  "reservations": [
+    {
+      "id":"rsv-a2","work":"upscale_1080","recipe":"upscale_1080","run_id":"run-a2",
+      "task_ids":["3a0c6e21"],"pid":48113,"held_since":"2026-12-23T20:00:06Z",
+      "command":["./upscale.sh","1080","bhd2/BHD002-8.mp4","bhd2/BHD002-8_1080.mp4"],
+      "allocations":[{"device_id":"gpu0","resources":{"compute":84,"memory":46}},{"device_id":"gpu1","resources":{"compute":84,"memory":46}}]
+    },
+    {
+      "id":"rsv-b2","work":"csp_qwen (2 tasks)","recipe":"csp_qwen","run_id":"run-b2",
+      "task_ids":["7c0d41aa","6c4bdb21"],"pid":48233,"held_since":"2026-12-23T19:56:00Z",
+      "command":["csp","--actors","cast.json","ep03.json"],
+      "allocations":[{"device_id":"gpu2","resources":{"compute":50,"memory":10}}]
+    },
+    {
+      "id":"rsv-shell","work":"direct reserve","recipe":null,"run_id":null,
+      "task_ids":[],"pid":50112,"held_since":"2026-12-23T19:48:00Z","command":["bash"],
+      "allocations":[{"device_id":"gpu2","resources":{"compute":25,"memory":12}}]
+    }
+  ],
+  "queues": [
+    {"recipe":"upscale_1080","priority":10,"runs":1,"pending":2,"oldest_queued_at":"2026-12-23T16:48:00Z"},
+    {"recipe":"csp_qwen","priority":0,"runs":1,"pending":140,"oldest_queued_at":"2026-12-23T17:20:00Z"}
+  ],
+  "windows": [
+    {"minutes":15,"covered_seconds":900,"outcomes":[{"recipe":"upscale_1080","success":3,"failure":1,"cancelled":1},{"recipe":"csp_qwen","success":56,"failure":2,"cancelled":1}]},
+    {"minutes":60,"covered_seconds":3600,"outcomes":[{"recipe":"upscale_1080","success":7,"failure":2,"cancelled":1},{"recipe":"csp_qwen","success":182,"failure":6,"cancelled":3}]},
+    {"minutes":1440,"covered_seconds":86400,"outcomes":[{"recipe":"upscale_1080","success":39,"failure":7,"cancelled":2},{"recipe":"csp_qwen","success":2672,"failure":51,"cancelled":10}]}
+  ]
+}
