@@ -18,6 +18,7 @@ class Spawned:
     child: subprocess.Popen
     log: IO[bytes]
     log_path: str
+    reservation_id: str | None = None
 
 
 @dataclass
@@ -83,7 +84,7 @@ def launch(
     # The `with` has closed our copy of the lease; the child holds the only one.
     final = paths.log_path(dbpath, head.id, child.pid)
     os.rename(provisional, final)
-    return Spawned(child, log, final)
+    return Spawned(child, log, final, lease.reservation_id)
 
 
 def _spawn_failed(log: IO[bytes], provisional: str, code: int, note: str) -> SpawnFailure:
@@ -98,4 +99,4 @@ def sentinel(socket_path: str | None = None):
     """One zero-size reservation held for the daemon's lifetime (PLAN 7.6)."""
     from reserved import sdk
 
-    return sdk.Reservation("backlogd", sdk.DeviceConstraint("cpu"), socket_path=socket_path)
+    return sdk.Reservation("backlogd", sdk.DeviceConstraint(), socket_path=socket_path)

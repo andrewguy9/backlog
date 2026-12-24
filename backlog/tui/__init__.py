@@ -1,1 +1,1 @@
-"""Read-only TUI prototype: immutable snapshots, a pure renderer and a mock source."""
+"""Read-only terminal overview: immutable snapshots, pure rendering and live/mock sources."""

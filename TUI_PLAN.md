@@ -4,10 +4,10 @@ Build the status design in [IDEAS.md](IDEAS.md#3-the-status-screen-backlog-top)
 around an immutable snapshot, a pure screen renderer and a terminal-owning
 event loop. Poll data once a second while servicing keyboard input promptly.
 
-The renderer and curses loop are exposed through `backlog top`. The current
-prototype requires an explicit `--mock` source. Connecting it to `backlogd`
-and adding durable outcome history remain implementation steps. Mock mode
-makes no daemon requests and cannot change or cancel jobs.
+The renderer and curses loop are exposed through `backlog top`, which now
+reads live overview snapshots from `backlogd`. Explicit `--mock` mode still
+makes no daemon requests. The screen observes the queue; it has no job-control
+commands.
 
 ## 1. Keep the three boundaries explicit
 
@@ -37,7 +37,7 @@ devices or table position. Budget segments have a stable identity order.
 ## 2. Agree on the snapshot contract
 
 The fixture [overview.json](tests/fixtures/tui/overview.json) is a concrete
-version-1 example of the proposed overview payload:
+version-1 example of the overview payload:
 
 - Capture time, reservation-source capture time, host and scheduler state.
 - Devices with independently named resource capacities and units. A missing
@@ -104,7 +104,7 @@ last frame. Static `--frame N` first applies earlier replay steps so a
 failure frame retains the correct last good snapshot. `--age` advances the
 display clock deterministically.
 
-The prototype uses escaped ASCII for predictable cell widths and neutralizes
+The renderer uses escaped ASCII for predictable cell widths and neutralizes
 terminal control characters in displayed metadata. Full Unicode cell-width
 support is a separate renderer improvement. The initial four-device layout
 fits 80x24. Smaller terminals get a resize message; all resource types stay
@@ -119,7 +119,8 @@ One worker owns the snapshot source. It has at most one request in flight
 and one unread result. A new result replaces an unread old result. It waits
 one polling interval after completing a fetch, avoiding catch-up bursts
 after slow requests. The live source must apply finite connect, write and
-read deadlines; a worker alone does not make an unbounded RPC safe.
+read deadlines; the live source enforces one deadline per fetch, including
+connection setup. Quitting shuts down an active read before joining the worker.
 
 Only the main thread reads keys or calls curses:
 
@@ -153,44 +154,62 @@ screen, and a final termios restoration restores the original input flags on
 normal exit and exceptions. Quitting stops observation only.
 There is no job-control RPC in this milestone.
 
-## 5. Connect live data in small implementation steps
+## 5. Live integration
 
-1. **Finish the snapshot producer and durable statistics.** Add `queued_at`
-   and append-only, deduplicated attempt-outcome events in the same database
-   transactions as task transitions. Aggregate counts over one snapshot
-   time and return coverage information. Test cancellation, batches, retries,
-   task clearing, daemon restarts and incomplete history.
-2. **Add a reservation snapshot adapter.** Confirm the structured status
-   interface available in `reserved`; extend it if it does not expose
-   capacities, lease identities and per-device allocations. Correlate lease
-   labels with backlog runs and preserve external reservation labels. Keep
-   source freshness distinct from backlog's database snapshot time.
-3. **Cache external reads outside the scheduler's critical path.** The
-   current daemon services RPC synchronously in its scheduling/select loop.
-   An overview request must not wait on a slow `reserved` call. A bounded
-   sampler can publish the latest immutable reservation snapshot. Database
-   work stays on the daemon thread or on a separately owned read connection;
-   the TUI's worker does not borrow the daemon's connection.
-4. **Expose `Store.overview()`.** Add the method to `Store`, which supplies
-   the RPC method whitelist, and return a plain versioned dict that the
-   existing JSON protocol can carry. Inject the runtime snapshot provider
-   into `LocalStore` and preserve it in `as_user()`. Do not send the new
-   dataclasses over RPC without registering them in the protocol. Add bounded
-   response sizes and buffered partial writes: the present nonblocking
-   listener calls `sendall`, which needs attention for a larger overview.
-5. **Implement a worker-owned `LiveSource`.** Extend the blocking client
-   with finite connection/read/write deadlines. Fetch the overview and
-   decode it with the same `Snapshot.from_dict` used by fixtures. On timeout
-   or disconnect, discard the connection and reconnect on the next poll;
-   do not reuse a timed-out buffered reader. Preserve the last frame while
-   reconnecting and make source shutdown bounded.
-6. **Connect the public commands to live data.** `backlog top` already routes
-   through the existing CLI to this renderer/loop. Use `LiveSource` when
-   `--mock` is absent, add exit-3 behavior for initial daemon unavailability,
-   and add `backlog status` to print one snapshot using the same model.
-   Preserve `top --mock ... --format ...` for reproducing a screen from
-   saved JSON. Until the adapter exists, bare `backlog top` reports that live
-   data is not connected and gives the explicit mock option.
+`backlog/overview.py` combines one database read transaction with the most
+recent reservation sample. `Store.overview()` returns the versioned plain
+JSON dict through the existing protocol. `LocalStore.as_user()` preserves
+the injected provider. Database reads remain on the daemon thread.
+
+A daemon-owned sampler queries `reserved`'s structured status operation with
+a 0.75-second deadline and a one-second interval after completion. It never
+uses the daemon's database connection. It publishes device capacities,
+lease identities and all per-device allocations. A failure preserves the
+last valid reservation data, capture time and a separate source error.
+The UI labels those bars stale; before the first successful sample it shows
+unknown reservations. This RPC does not wait for the sampler. The daemon's
+zero-size liveness sentinel can use any device type, including GPU-only hosts.
+
+The runner retains the exact granted lease identity alongside the child
+process. The producer associates that identity with all tasks sharing the
+process/log, keeping batches distinct from tasks. Labels from outside
+backlog remain visible. An unsampled new lease gets a row with its real
+identity and task counts but no invented allocations; its next sample fills
+in the bars. A cached previous attempt cannot attach to a new retry just
+because its label contains the same task ID.
+
+Schema 3 adds `queued_at`, an attempt generation and a bounded outcome ledger.
+A trigger records one outcome per task/attempt in the transaction that makes
+the task terminal, including cancellation, launch failure and orphan sweeps.
+Events contain recipe, optional process/log identity, outcome and completion
+time. Retries/requeues advance the generation and reset the queue-entry time.
+Clearing tasks preserves their events. Events older than 24 hours are pruned
+on completion; all three windows use one capture time and the persisted
+history start. Migration starts new history rather than claiming knowledge
+of overwritten attempts; preexisting pending wait times are unknown.
+Restart the updated daemon to migrate; older daemon binaries reject schema 3.
+
+The listener buffers partial nonblocking writes and applies backpressure to
+clients with pending output. Requests/replies are limited to 16 MiB and up
+to 128 connected clients. A peer that stops reading does not hold up other
+clients or scheduling. Large log responses are subject to the same limit.
+
+`backlog/tui/source.py` owns each bounded overview connection and decodes the
+same `Snapshot.from_dict` used by mock files. Each poll uses a fresh socket;
+failed streams are discarded. The UI polls independently of input, retains
+the last full snapshot on disconnect and recovers automatically. An older
+daemon without `overview` gets a restart hint. Startup unavailability exits 3.
+
+```sh
+backlog top
+backlog top --socket /run/backlog/backlogd.sock --timeout 0.75
+backlog top --format text
+backlog top --format svg --output /tmp/backlog-top-live.svg
+```
+
+`backlog top --format text` provides the one-shot live report through the same
+model and renderer. A separate `backlog status` alias can be added later.
+Measured device utilization and device-grid scrolling remain later work.
 
 ## 6. Acceptance checks
 
@@ -206,6 +225,9 @@ There is no job-control RPC in this milestone.
 - PTY smoke tests exercise actual curses initialization, input, repeated
   updates, resizing and terminal restoration. Off-screen exports verify
   exact geometry and styling without needing a GPU host.
-- After live integration, one socket-level test verifies the real overview
-  contract, bounded failures and reconnects; one daemon integration test
-  verifies that viewing the screen does not stall scheduling.
+- Socket tests verify the real overview contract, partial replies, a peer
+  that stops reading, bounded failures, reconnects and quitting during a read.
+  A CPU-only integration test runs real `reserved` and `backlogd`, checks
+  live batch allocations and queue counts, exports a screen and verifies
+  completion history after clearing tasks. The full daemon integration suite
+  continues to exercise scheduling, cancellation, batches and restarts.

@@ -168,7 +168,7 @@ milestone answers how much capacity has been reserved, using `reserved`'s
 reservation state. Actual GPU activity and memory use are a later milestone
 and do not hold up this screen.
 
-The implementation outline and runnable mock-rendering harness are in
+The live integration details and runnable mock-rendering harness are in
 [TUI_PLAN.md](TUI_PLAN.md).
 
 ### An example situation

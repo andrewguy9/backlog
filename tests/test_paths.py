@@ -64,6 +64,7 @@ def test_schema_v1_migrates_to_current(tmp_path):
     dbp = str(tmp_path / "old.db")
     c = sqlite3.connect(dbp)
     v1 = db.SCHEMA.replace("    user         TEXT NOT NULL DEFAULT '',\n", "").replace("    uid          INTEGER NOT NULL DEFAULT -1,\n", "")
+    v1 = v1.replace("    queued_at        TEXT,\n", "").replace("    attempt          INTEGER NOT NULL DEFAULT 0,\n", "")
     assert "user" not in v1 and "uid" not in v1
     c.executescript(v1)
     c.execute("INSERT INTO meta VALUES ('schema_version', '1')")

@@ -1,4 +1,4 @@
-"""Versioned input shared by fixtures and the future overview RPC adapter."""
+"""Versioned input shared by fixtures and the live overview RPC adapter."""
 
 from __future__ import annotations
 
@@ -111,12 +111,15 @@ class Snapshot:
     reservations: tuple[Reservation, ...]
     queues: tuple[Queue, ...]
     windows: tuple[Window, ...]
+    resources_error: str | None = None
 
     def window(self, minutes: int) -> Window | None:
         return next((w for w in self.windows if w.minutes == minutes), None)
 
     @classmethod
     def from_dict(cls, data: dict) -> Snapshot:
+        if not isinstance(data, dict):
+            raise ValueError("overview snapshot must be an object")
         if data.get("version") != 1:
             raise ValueError("unsupported overview snapshot version")
         captured = timestamp(data["captured_at"])
@@ -154,4 +157,4 @@ class Snapshot:
             if not window.minutes or len({o.recipe for o in window.outcomes}) != len(window.outcomes):
                 raise ValueError("invalid outcome window")
         return cls(captured, timestamp(data.get("resources_at")), data["host"], data["scheduler"],
-                   devices, reservations, queues, windows)
+                   devices, reservations, queues, windows, data.get("resources_error"))

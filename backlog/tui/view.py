@@ -264,6 +264,10 @@ def render(snapshot: Snapshot | None, state: UiState, size: tuple[int, int], *,
     c.put(2, 0, f"Last {state.window_minutes}m: {recent_text}", Style.DIM)
     success, failure, rate = metrics(outcomes, window)
     c.put(3, 0, f"Success {success} | Fail {failure} | Tasks/Min {rate} (attempts; cancellations separate)")
+    if snapshot.resources_error:
+        c.put(4, 0, f"Reservations STALE / UNKNOWN ({age(snapshot.resources_at, now)} old): {snapshot.resources_error}", Style.HEADER)
+    else:
+        c.put(4, 0, f"Reservations sampled {age(snapshot.resources_at, now)} ago", Style.DIM)
     c.put(5, 0, f"DEVICE CAPACITY | selected {state.selected_reservation or '--'} | / selected # other . free", Style.HEADER)
     resource_names = list(dict.fromkeys(b.name for d in snapshot.devices for b in d.budgets))
     slot = (width-10)//max(1, len(resource_names))

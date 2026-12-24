@@ -1,4 +1,4 @@
-"""Terminal overview. This prototype currently uses explicit mock snapshots."""
+"""Live terminal overview of backlogd and reserved, or a reproducible mock screen."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .runtime import MockSource, Received, Session, interactive
 from .view import UiState
+from .source import LiveSource
 
 
 class Parser(argparse.ArgumentParser):
@@ -37,6 +38,8 @@ def main(argv=None, *, out=None, err=None, stdin=None) -> int:
     stdin = sys.stdin if stdin is None else stdin
     parser = Parser(prog="backlog top", description=__doc__, out=out, err=err)
     parser.add_argument("--mock", help="snapshot JSON or replay manifest; no daemon required")
+    parser.add_argument("--socket", help="backlogd socket (default: BACKLOG_SOCKET or the usual discovery path)")
+    parser.add_argument("--timeout", type=float, default=0.75, help="live snapshot deadline in seconds")
     parser.add_argument("--format", choices=("text", "svg"), help="render one frame instead of opening the TUI")
     parser.add_argument("--output", type=Path, help="write one frame to this file (default format: text)")
     parser.add_argument("--size", type=size, default=(100, 32), help="off-screen size in COLSxROWS")
@@ -52,25 +55,27 @@ def main(argv=None, *, out=None, err=None, stdin=None) -> int:
         args = parser.parse_args(argv)
         if args.frame < 0 or not math.isfinite(args.age) or args.age < 0 or not math.isfinite(args.interval) or args.interval <= 0:
             parser.error("frame and age must be nonnegative; interval must be positive")
+        if not math.isfinite(args.timeout) or args.timeout <= 0:
+            parser.error("timeout must be positive")
+        if not args.mock and (args.frame or args.age or args.loop):
+            parser.error("frame, age and loop require --mock")
         exporting = args.format is not None or args.output is not None
         if args.interactive and exporting:
             parser.error("interactive mode cannot export a static screen")
-        if not args.mock:
-            print("backlog top: live overview data is not connected yet; use --mock <snapshot.json> for this prototype", file=err)
-            return 1
         if not exporting and (not stdin.isatty() or not out.isatty()):
             parser.error("interactive mode requires a TTY; use --format text or --format svg to render off-screen")
     except SystemExit as exc:
         return int(exc.code or 0)
     state = UiState(selected_reservation=args.select, window_minutes=args.window)
     try:
-        source = MockSource.load(args.mock, loop=args.loop)
+        source = MockSource.load(args.mock, loop=args.loop) if args.mock else LiveSource(args.socket, timeout=args.timeout)
+        initial = None if args.mock else source.fetch()
         if not exporting:
-            return interactive(source, state, args.interval)
+            return interactive(source, state, args.interval, initial=initial)
         session = Session(state)
         for index in range(args.frame+1):
             try:
-                session.accept(Received(float(index), snapshot=source.fetch()))
+                session.accept(Received(float(index), snapshot=initial if initial is not None else source.fetch()))
             except ConnectionError as exc:
                 session.accept(Received(float(index), error=str(exc)))
         frame = session.frame(args.frame+args.age, args.size)
@@ -81,6 +86,9 @@ def main(argv=None, *, out=None, err=None, stdin=None) -> int:
         else:
             out.write(output)
         return 0
+    except ConnectionError as exc:
+        print(f"backlog top: {exc}", file=err)
+        return 3
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"backlog top: {exc}", file=err)
         return 2

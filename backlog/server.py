@@ -12,6 +12,7 @@ import os
 import select
 import socket
 import stat
+from dataclasses import dataclass, field
 from typing import Any
 
 from backlog import protocol, store
@@ -30,9 +31,20 @@ class Server:
             if method not in store.METHODS:
                 raise AttributeError(f"unknown method {method!r}")
             fn = getattr(self.local.as_user(uid), method)
-            return protocol.response(rid, fn(*req.get("args", []), **req.get("kwargs", {})))
+            reply = protocol.response(rid, fn(*req.get("args", []), **req.get("kwargs", {})))
+            if len(reply) > protocol.MAX_MESSAGE:
+                raise ValueError("response exceeds message limit")
+            return reply
         except Exception as exc:  # noqa: BLE001 - every failure is reported to the caller
             return protocol.error(rid, exc)
+
+
+@dataclass
+class Peer:
+    sock: socket.socket
+    uid: int
+    incoming: bytearray = field(default_factory=bytearray)
+    outgoing: bytearray = field(default_factory=bytearray)
 
 
 class Listener:
@@ -50,22 +62,31 @@ class Listener:
         os.chmod(path, mode)
         self.sock.listen(64)
         self.sock.setblocking(False)
-        self.clients: dict[int, tuple[socket.socket, bytearray, int]] = {}  # fd -> (sock, inbuf, uid)
+        self.clients: dict[int, Peer] = {}
 
     def fds(self) -> list[int]:
-        return [self.sock.fileno(), *self.clients]
+        return [self.sock.fileno(), *(fd for fd, peer in self.clients.items() if not peer.outgoing)]
 
-    def service(self, ready: list[int]) -> None:
+    def write_fds(self) -> list[int]:
+        return [fd for fd, peer in self.clients.items() if peer.outgoing]
+
+    def service(self, ready: list[int], writable: list[int] = ()) -> None:
         for fd in ready:
             if fd == self.sock.fileno():
                 self._accept()
             elif fd in self.clients:
                 self._read(fd)
+        for fd in writable:
+            if fd in self.clients:
+                self._write(fd)
 
     def _accept(self) -> None:
         try:
             c, _ = self.sock.accept()
         except (BlockingIOError, OSError):
+            return
+        if len(self.clients) >= 128:
+            c.close()
             return
         try:
             uid = protocol.peer_uid(c)
@@ -73,12 +94,12 @@ class Listener:
             c.close()
             return
         c.setblocking(False)
-        self.clients[c.fileno()] = (c, bytearray(), uid)
+        self.clients[c.fileno()] = Peer(c, uid)
 
     def _read(self, fd: int) -> None:
-        c, buf, uid = self.clients[fd]
+        peer = self.clients[fd]
         try:
-            data = c.recv(65536)
+            data = peer.sock.recv(65536)
         except BlockingIOError:
             return
         except OSError:
@@ -86,21 +107,40 @@ class Listener:
         if not data:
             self._drop(fd)
             return
-        buf += data
-        while b"\n" in buf:
-            line, _, rest = bytes(buf).partition(b"\n")
-            del buf[: len(line) + 1]
+        peer.incoming += data
+        if len(peer.incoming) > protocol.MAX_MESSAGE:
+            self._drop(fd)
+            return
+        self._respond(fd)
+
+    def _respond(self, fd: int) -> None:
+        peer = self.clients[fd]
+        while not peer.outgoing and b"\n" in peer.incoming:
+            line, _, rest = peer.incoming.partition(b"\n")
+            peer.incoming = rest
             if not line.strip():
                 continue
-            try:
-                c.sendall(self.server.handle(line, uid))
-            except OSError:
-                self._drop(fd)
-                return
+            reply = self.server.handle(line, peer.uid)
+            peer.outgoing.extend(reply)
+
+    def _write(self, fd: int) -> None:
+        peer = self.clients[fd]
+        try:
+            sent = peer.sock.send(peer.outgoing[:65536])
+        except BlockingIOError:
+            return
+        except OSError:
+            self._drop(fd)
+            return
+        if not sent:
+            self._drop(fd)
+            return
+        del peer.outgoing[:sent]
+        if not peer.outgoing:
+            self._respond(fd)
 
     def _drop(self, fd: int) -> None:
-        c, _, _ = self.clients.pop(fd)
-        c.close()
+        self.clients.pop(fd).sock.close()
 
     def close(self) -> None:
         for fd in list(self.clients):
@@ -115,5 +155,5 @@ class Listener:
 def serve(listener: Listener, stop) -> None:
     """Blocking loop for tests: run until `stop.is_set()`."""
     while not stop.is_set():
-        ready, _, _ = select.select(listener.fds(), [], [], 0.05)
-        listener.service(ready)
+        ready, writable, _ = select.select(listener.fds(), listener.write_fds(), [], 0.05)
+        listener.service(ready, writable)

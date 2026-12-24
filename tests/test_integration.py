@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -36,7 +37,8 @@ class Stack:
     def __init__(self, root, ram_mb=256):
         self.root = root
         (root / "cpu.json").write_text(json.dumps({"devices": [{"name": "cpu", "type": "cpu", "ram_mb": ram_mb, "compute_units": 4}]}))
-        self.env = dict(os.environ, BACKLOG_HOME=str(root / "home"), BACKLOG_SOCKET="./b.sock", RESERVED_SOCKET="./r.sock")
+        self.env = dict(os.environ, BACKLOG_HOME=str(root / "home"), BACKLOG_SOCKET="./b.sock", RESERVED_SOCKET="./r.sock",
+                        PYTHONPATH=os.pathsep.join(filter(None, (str(Path(__file__).resolve().parents[1]), os.environ.get("PYTHONPATH")))))
         self.rsv = None
         self.bld = None
         self.start_reserved()
@@ -118,6 +120,35 @@ def stack(tmp_path):
 
 
 # ---------------------------------------------------------------- the happy path
+
+
+def test_live_top_matches_real_batch_allocations_and_keeps_completed_stats(stack, monkeypatch):
+    from backlog import client
+    from backlog.tui.snapshot import Snapshot
+
+    monkeypatch.chdir(stack.root)
+    stack.ok("type", "create", "top-test", "-n", "2", "type=cpu,ram=256", "--", "sh", "-c", "sleep 2; echo done", "w", "{}")
+    stack.ok("task", "create", "--async", "top-test", "one", "two", "three", "four")
+    c = client.Client("b.sock", timeout=1)
+    try:
+        def allocated_batch():
+            snapshot = Snapshot.from_dict(c.overview())
+            return any(r.recipe == "top-test" and len(r.task_ids) == 2 and r.allocations for r in snapshot.reservations)
+        assert wait_for(allocated_batch)
+        snapshot = Snapshot.from_dict(c.overview())
+        lease = next(r for r in snapshot.reservations if r.recipe == "top-test")
+        assert len(snapshot.devices) == 1 and lease.amount("cpu", "memory") == 256
+        assert snapshot.queues[0].runs == 1 and snapshot.queues[0].pending == 2
+        screen = stack.ok("top", "--format", "text", "--select", lease.id)
+        assert "1 backlog runs / 2 tasks | 2 queued" in screen
+        assert "256/256MB" in screen and "top-test" in screen
+        assert wait_for(lambda: [s for _, s in stack.rows("top-test")] == ["success"]*4)
+        outcomes = Snapshot.from_dict(c.overview()).window(15).totals()
+        assert (outcomes.success, outcomes.failure, outcomes.cancelled) == (4, 0, 0)
+        stack.ok("task", "clear", "top-test")
+        assert Snapshot.from_dict(c.overview()).window(15).totals().success == 4
+    finally:
+        c.close()
 
 
 def test_queue_drains_and_reserved_ledger_is_clean(stack):

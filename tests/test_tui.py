@@ -139,7 +139,7 @@ class TuiTests(unittest.TestCase):
         self.assertEqual(code, 0)
         run.assert_called_once()
 
-    def test_backlog_top_help_errors_and_missing_live_adapter(self):
+    def test_backlog_top_help_and_errors(self):
         from backlog import cli
 
         out, err = io.StringIO(), io.StringIO()
@@ -147,7 +147,7 @@ class TuiTests(unittest.TestCase):
         self.assertIn("backlog top", out.getvalue())
         self.assertIn("--mock", out.getvalue())
         self.assertEqual(err.getvalue(), "")
-        for args, expected, message in ((["top"], 1, "live overview data is not connected"),
+        for args, expected, message in ((["top"], 2, "requires a TTY"),
                                         (["top", "--bogus"], 2, "unrecognized arguments"),
                                         (["top", "--mock", str(FIXTURES/"overview.json")], 2, "requires a TTY")):
             with self.subTest(args=args):

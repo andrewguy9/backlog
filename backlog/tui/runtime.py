@@ -19,7 +19,7 @@ from .view import Frame, Style, UiState, reconcile, render, update
 
 class Source(Protocol):
     def fetch(self) -> Snapshot:
-        """Return one immutable snapshot. A future socket source must enforce a timeout."""
+        """Return one immutable snapshot; socket sources enforce finite deadlines."""
 
 
 class MockSource:
@@ -99,6 +99,9 @@ class Poller:
 
     def close(self):
         self.stop.set()
+        close = getattr(self.source, "close", None)
+        if close:
+            close()
         self.thread.join(timeout=1.0)
 
 
@@ -138,7 +141,7 @@ class Session:
         return result
 
 
-def interactive(source: Source, state: UiState, interval: float = 1.0) -> int:
+def interactive(source: Source, state: UiState, interval: float = 1.0, *, initial: Snapshot | None = None) -> int:
     import curses
     import sys
     import termios
@@ -147,6 +150,8 @@ def interactive(source: Source, state: UiState, interval: float = 1.0) -> int:
     original_terminal = termios.tcgetattr(terminal_fd)
     poller = Poller(source, interval)
     session = Session(state)
+    if initial is not None:
+        session.accept(Received(time.monotonic(), snapshot=initial))
 
     def run(screen):
         screen.keypad(True)
