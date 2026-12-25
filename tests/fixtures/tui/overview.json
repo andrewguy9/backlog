@@ -30,9 +30,23 @@
     }
   ],
   "queues": [
-    {"recipe":"upscale_1080","priority":10,"runs":1,"pending":3,"oldest_queued_at":"2026-12-23T16:48:00Z"},
-    {"recipe":"csp_qwen","priority":0,"runs":1,"pending":140,"oldest_queued_at":"2026-12-23T17:20:00Z"}
+    {"recipe":"upscale_1080","priority":10,"runs":1,"pending":3,"oldest_queued_at":"2026-12-23T16:48:00Z","progress":{"total":50,"running_tasks":1,"success":38,"failure":6,"cancelled":2}},
+    {"recipe":"csp_qwen","priority":0,"runs":1,"pending":140,"oldest_queued_at":"2026-12-23T17:20:00Z","progress":{"total":3000,"running_tasks":2,"success":2800,"failure":50,"cancelled":8}}
   ],
+  "upcoming": [
+    {"id":"3a0c6e21","submission":"a12f0001-upscale","recipe":"upscale_1080","priority":10,"queued_at":"2026-12-23T16:48:00Z","cwd":"/work/video","input":"bhd2/BHD002-8.mp4"},
+    {"id":"next-upscale-9","submission":"a12f0001-upscale","recipe":"upscale_1080","priority":10,"queued_at":"2026-12-23T16:48:00Z","cwd":"/work/video","input":"bhd2/BHD002-9.mp4"},
+    {"id":"next-upscale-10","submission":"a12f0001-upscale","recipe":"upscale_1080","priority":10,"queued_at":"2026-12-23T16:48:00Z","cwd":"/work/video","input":"bhd2/BHD002-10.mp4"},
+    {"id":"next-csp-4","submission":"b24f0001-csp","recipe":"csp_qwen","priority":0,"queued_at":"2026-12-23T17:20:00Z","cwd":"/work/captions","input":"captions/ep04.json"},
+    {"id":"next-csp-5","submission":"b24f0001-csp","recipe":"csp_qwen","priority":0,"queued_at":"2026-12-23T17:20:00Z","cwd":"/work/captions","input":"captions/ep05.json"},
+    {"id":"next-csp-6","submission":"b24f0001-csp","recipe":"csp_qwen","priority":0,"queued_at":"2026-12-23T17:20:00Z","cwd":"/work/captions","input":"captions/ep06.json"}
+  ],
+  "submissions": [
+    {"id":"a12f0001-upscale","recipe":"upscale_1080","priority":10,"runs":1,"pending":3,"created_at":"2026-12-23T16:48:00Z","cwd":"/work/video","progress":{"total":8,"running_tasks":1,"success":3,"failure":1,"cancelled":0}},
+    {"id":"b24f0001-csp","recipe":"csp_qwen","priority":0,"runs":1,"pending":140,"created_at":"2026-12-23T17:20:00Z","cwd":"/work/captions","progress":{"total":3000,"running_tasks":2,"success":2800,"failure":50,"cancelled":8}},
+    {"id":"a12f0002-old","recipe":"upscale_1080","priority":10,"runs":0,"pending":0,"created_at":"2026-12-22T13:00:00Z","cwd":"/work/video","progress":{"total":42,"running_tasks":0,"success":35,"failure":5,"cancelled":2}}
+  ],
+  "submission_count": 3,
   "windows": [
     {"minutes":15,"covered_seconds":900,"outcomes":[{"recipe":"upscale_1080","success":2,"failure":1,"cancelled":1},{"recipe":"csp_qwen","success":56,"failure":2,"cancelled":1}]},
     {"minutes":60,"covered_seconds":3600,"outcomes":[{"recipe":"upscale_1080","success":6,"failure":2,"cancelled":1},{"recipe":"csp_qwen","success":182,"failure":6,"cancelled":3}]},

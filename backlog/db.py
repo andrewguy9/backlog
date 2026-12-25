@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS tasks_queue ON tasks (state, priority DESC, rowid ASC);
 CREATE INDEX IF NOT EXISTS tasks_submission ON tasks (submission);
+CREATE INDEX IF NOT EXISTS tasks_type ON tasks (type);
 CREATE TABLE IF NOT EXISTS outcomes (
     task_id TEXT NOT NULL,
     attempt INTEGER NOT NULL,
@@ -97,6 +98,7 @@ END
 """
 
 MIN_PREFIX = 4
+OVERVIEW_LIMIT = 100
 
 
 class DbError(Exception):
@@ -532,11 +534,36 @@ def overview_rows(conn, captured_at: str) -> dict:
             SELECT ty.name AS recipe, ty.priority,
                    COUNT(DISTINCT CASE WHEN t.state='in_progress' THEN t.log END) AS runs,
                    SUM(CASE WHEN t.state='pending' THEN 1 ELSE 0 END) AS pending,
+                   COUNT(t.id) AS total,
+                   SUM(CASE WHEN t.state='in_progress' THEN 1 ELSE 0 END) AS running_tasks,
+                   SUM(CASE WHEN t.state='success' THEN 1 ELSE 0 END) AS success,
+                   SUM(CASE WHEN t.state='failure' THEN 1 ELSE 0 END) AS failure,
+                   SUM(CASE WHEN t.state='cancelled' THEN 1 ELSE 0 END) AS cancelled,
                    CASE WHEN SUM(t.state='pending' AND t.queued_at IS NULL) > 0 THEN NULL
                         ELSE MIN(CASE WHEN t.state='pending' THEN t.queued_at END) END AS oldest_queued_at
-            FROM types ty LEFT JOIN tasks t ON t.type=ty.name AND t.state IN ('pending','in_progress')
+            FROM types ty LEFT JOIN tasks t ON t.type=ty.name
             GROUP BY ty.name ORDER BY ty.priority DESC, ty.name
         """)]
+        upcoming = [dict(r) for r in conn.execute("""
+            SELECT id, submission, type AS recipe, priority, queued_at, cwd,
+                   substr(args, 1, 4096) AS args_json, length(args)>4096 AS truncated
+            FROM tasks WHERE state='pending'
+            ORDER BY priority DESC, rowid ASC LIMIT :limit
+        """, {"limit": OVERVIEW_LIMIT})]
+        submissions = [dict(r) for r in conn.execute("""
+            SELECT s.id, s.type AS recipe, s.created_at, s.cwd, ty.priority,
+                   COUNT(*) AS total,
+                   COUNT(DISTINCT CASE WHEN t.state='in_progress' THEN t.log END) AS runs,
+                   SUM(t.state='pending') AS pending, SUM(t.state='in_progress') AS running_tasks,
+                   SUM(t.state='success') AS success, SUM(t.state='failure') AS failure,
+                   SUM(t.state='cancelled') AS cancelled,
+                   COUNT(*) OVER () AS submission_count
+            FROM submissions s JOIN tasks t ON t.submission=s.id JOIN types ty ON ty.name=s.type
+            GROUP BY s.id
+            ORDER BY (SUM(t.state IN ('pending','in_progress'))>0) DESC, ty.priority DESC,
+                     COALESCE(MAX(t.finished_at), s.created_at) DESC, s.id
+            LIMIT :limit
+        """, {"limit": OVERVIEW_LIMIT})]
         history = conn.execute("SELECT value FROM meta WHERE key='history_started_at'").fetchone()[0]
         windows = []
         for minutes in (15, 60, 1440):
@@ -549,7 +576,9 @@ def overview_rows(conn, captured_at: str) -> dict:
             """, {"cutoff": cutoff, "captured": captured_at})]
             windows.append({"minutes": minutes, "covered_seconds": min(minutes*60, max(0,
                 (captured-datetime.fromisoformat(history)).total_seconds())), "outcomes": outcomes})
-        return {"running": running, "queues": queues, "windows": windows}
+        return {"running": running, "queues": queues, "windows": windows,
+                "upcoming": upcoming, "submissions": submissions,
+                "submission_count": submissions[0]["submission_count"] if submissions else 0}
     finally:
         conn.execute("ROLLBACK")  # read transaction only
 

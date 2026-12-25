@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import html
+import textwrap
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 
-from .snapshot import Outcomes, Snapshot, Window
+from .snapshot import Outcomes, Progress, Snapshot, Window
 
 
 class Style(StrEnum):
@@ -102,6 +103,9 @@ class Canvas:
 class UiState:
     selected_reservation: str | None = None
     selected_recipe: str | None = None
+    selected_submission: str | None = None
+    selected_task: str | None = None
+    progress_group: str = "recipes"
     focus: str = "reservations"
     window_minutes: int = 15
     queue_sort: str = "priority"
@@ -126,26 +130,43 @@ def queue_rows(snapshot: Snapshot, state: UiState):
 
 
 def reconcile(state: UiState, snapshot: Snapshot) -> UiState:
-    if state.selected_reservation not in {r.id for r in snapshot.reservations}:
-        state = replace(state, selected_reservation=None,
-                        details=False if state.focus == "reservations" else state.details)
-    if state.selected_recipe not in {q.recipe for q in snapshot.queues}:
-        state = replace(state, selected_recipe=None,
-                        details=False if state.focus == "queues" else state.details)
+    identities = {
+        "selected_reservation": {r.id for r in snapshot.reservations},
+        "selected_recipe": {q.recipe for q in snapshot.queues},
+        "selected_submission": {s.id for s in snapshot.submissions or ()},
+        "selected_task": {t.id for t in snapshot.upcoming or ()},
+    }
+    for field, known in identities.items():
+        if getattr(state, field) not in known:
+            state = replace(state, **{field: None},
+                            details=False if selection_field(state) == field else state.details)
     return state
+
+
+def selection_field(state: UiState) -> str:
+    if state.focus == "reservations":
+        return "selected_reservation"
+    if state.focus == "upcoming":
+        return "selected_task"
+    return "selected_recipe" if state.progress_group == "recipes" else "selected_submission"
 
 
 def update(state: UiState, key: str, snapshot: Snapshot | None) -> UiState:
     if key in ("q", "\x03"):
         return replace(state, quit=True)
     if key == "TAB":
-        return replace(state, focus="queues" if state.focus == "reservations" else "reservations", details=False)
+        focuses = ("reservations", "queues", "upcoming")
+        return replace(state, focus=focuses[(focuses.index(state.focus)+1) % len(focuses)], details=False)
+    if key == "g":
+        return replace(state, focus="queues", progress_group="submissions" if state.progress_group == "recipes" else "recipes", details=False)
     if key == "w":
         windows = (15, 60, 1440)
         return replace(state, window_minutes=windows[(windows.index(state.window_minutes)+1) % 3])
     if key == "s":
         if state.focus == "reservations":
             return replace(state, oldest_first=not state.oldest_first)
+        if state.focus == "upcoming" or state.progress_group == "submissions":
+            return state  # preserve scheduler order and the active-first submission list
         sorts = ("priority", "pending", "wait")
         return replace(state, queue_sort=sorts[(sorts.index(state.queue_sort)+1) % 3])
     if key == "?":
@@ -155,11 +176,18 @@ def update(state: UiState, key: str, snapshot: Snapshot | None) -> UiState:
     if key == "ENTER":
         return replace(state, details=not state.details, help=False)
     if snapshot is not None and key in ("UP", "DOWN", "HOME", "END"):
-        rows = reservation_rows(snapshot, state) if state.focus == "reservations" else queue_rows(snapshot, state)
-        ids = [r.id if state.focus == "reservations" else r.recipe for r in rows]
+        if state.focus == "reservations":
+            ids = [r.id for r in reservation_rows(snapshot, state)]
+        elif state.focus == "upcoming":
+            ids = [t.id for t in snapshot.upcoming or ()]
+        elif state.progress_group == "submissions":
+            ids = [s.id for s in snapshot.submissions or ()]
+        else:
+            ids = [q.recipe for q in queue_rows(snapshot, state)]
         if not ids:
             return state
-        selected = state.selected_reservation if state.focus == "reservations" else state.selected_recipe
+        field = selection_field(state)
+        selected = getattr(state, field)
         if key == "HOME":
             index = 0
         elif key == "END":
@@ -168,7 +196,7 @@ def update(state: UiState, key: str, snapshot: Snapshot | None) -> UiState:
             index = len(ids)-1 if key == "UP" else 0
         else:
             index = max(0, min(len(ids)-1, ids.index(selected)+(1 if key == "DOWN" else -1)))
-        return replace(state, **{"selected_reservation" if state.focus == "reservations" else "selected_recipe": ids[index]})
+        return replace(state, **{field: ids[index]})
     return state
 
 
@@ -189,6 +217,28 @@ def metrics(outcomes: Outcomes, window: Window | None) -> tuple[str, str, str]:
     failure = f"{100*outcomes.failure/complete:.1f}%" if complete else "--"
     covered = min(window.minutes*60, window.covered_seconds)
     return success, failure, f"{complete*60/covered:.2f}" if covered else "--"
+
+
+def progress_text(progress: Progress | None, width: int = 24) -> str:
+    if progress is None:
+        return "unknown"
+    if not progress.total:
+        return "0/0 --"
+    percent = 100*progress.done//progress.total
+    text = f"{progress.done}/{progress.total} {percent}%"
+    cells = min(10, width-len(text)-3)
+    if cells >= 3:
+        filled = cells*progress.done//progress.total
+        text += " ["+"#"*filled+"."*(cells-filled)+"]"
+    return text
+
+
+def progress_details(progress: Progress | None, pending: int) -> list[str]:
+    if progress is None:
+        return ["Task progress unavailable; restart the updated backlogd"]
+    return [f"Retained tasks: {progress.done}/{progress.total} done; {progress.running_tasks} running; {pending} queued",
+            f"{progress.success} succeeded; {progress.failure} failed; {progress.cancelled} cancelled",
+            "Done includes success, failure and cancellation; resubmitting reopens a task."]
 
 
 def bar_cells(parts: list[tuple[str | None, float]], capacity: float, width: int,
@@ -297,24 +347,50 @@ def render(snapshot: Snapshot | None, state: UiState, size: tuple[int, int], *,
                 c.put(row, x+offset, cell.char, cell.style)
             c.put(row, x+bar_width+1, value, limit=slot-bar_width-1)
     y = 8+len(snapshot.devices)
-    free_rows = height-y-6
-    queue_space = max(1, free_rows//2)
-    reservation_space = max(1, free_rows-queue_space)
-    qr = []
-    for q in queue_rows(snapshot, state):
-        values = metrics(window.for_recipe(q.recipe) if window else Outcomes(q.recipe), window)
-        qr.append((q.recipe, (q.recipe, q.priority, q.runs, q.pending, age(q.oldest_queued_at, now), *values)))
-    queue_widths = [width-57, 4, 4, 6, 9, 9, 8, 10]
-    _table(c, y, f"QUEUES{' [focus]' if state.focus == 'queues' else ''} | sort {state.queue_sort}",
-           ("Recipe", "Pri", "Runs", "Queued", "Wait", "Success %", "Fail %", "Tasks/Min"),
-           qr, state.selected_recipe, queue_space, queue_widths)
+    free_rows = height-y-9
+    queue_space = max(1, (free_rows+2)//3)
+    upcoming_space = max(1, (free_rows+1)//3)
+    reservation_space = max(1, free_rows-queue_space-upcoming_space)
+    title = f"PROGRESS{' [focus]' if state.focus == 'queues' else ''} | {state.progress_group} | g group | retained tasks"
+    if state.progress_group == "recipes":
+        qr = []
+        for q in queue_rows(snapshot, state):
+            values = metrics(window.for_recipe(q.recipe) if window else Outcomes(q.recipe), window)
+            qr.append((q.recipe, (q.recipe, progress_text(q.progress, 22), q.runs, q.pending, *values)))
+        _table(c, y, title, ("Recipe", "Done / Total", "Runs", "Queued", "Success %", "Fail %", "Tasks/Min"),
+               qr, state.selected_recipe, queue_space, [width-65, 22, 4, 6, 9, 8, 10])
+    else:
+        qr = [(s.id, (s.id[:8], s.recipe, progress_text(s.progress, 22), s.runs, s.pending,
+                      s.progress.failure if s.progress else "--", s.progress.cancelled if s.progress else "--"))
+              for s in snapshot.submissions or ()]
+        if snapshot.submission_count is not None and snapshot.submission_count > len(qr):
+            title = f"PROGRESS{' [focus]' if state.focus == 'queues' else ''} | submissions | first {len(qr)}/{snapshot.submission_count} | g group"
+        _table(c, y, title, ("Submission", "Recipe", "Done / Total", "Runs", "Queued", "Failed", "Cancelled"),
+               qr, state.selected_submission, queue_space, [10, width-63, 22, 4, 6, 6, 9])
+        if not qr:
+            c.put(y+2, 0, "Submission progress unavailable; restart backlogd" if snapshot.submissions is None else "No submissions", Style.DIM)
     y += queue_space+3
+    next_rows = [(t.id, (index+1, t.recipe, t.input+("..." if t.truncated else "") or "(no inputs)",
+                        t.priority, age(t.queued_at, now), t.submission[:8])) for index, t in enumerate(snapshot.upcoming or ())]
+    next_title = "UP NEXT"+(" [focus]" if state.focus == "upcoming" else "")+" | priority / FIFO tasks"
+    if snapshot.upcoming is not None and pending > len(next_rows):
+        next_title += f" | first {len(next_rows)}/{pending}"
+    _table(c, y, next_title, ("#", "Recipe", "Input", "Pri", "Wait", "Submission"),
+           next_rows, state.selected_task, upcoming_space, [5, 20, width-53, 4, 9, 10])
+    if not next_rows:
+        c.put(y+2, 0, "Queue preview unavailable; restart backlogd" if snapshot.upcoming is None else "No pending tasks", Style.DIM)
+    y += upcoming_space+3
     rr = [(r.id, (r.id, r.work, age(r.held_since, now))) for r in reservation_rows(snapshot, state)]
     _table(c, y, "ACTIVE RESERVATIONS"+(" [focus]" if state.focus == "reservations" else "")+" | select to highlight budgets", ("Reservation", "Work", "Elapsed"),
            rr, state.selected_reservation, reservation_space, [20, width-33, 10])
-    c.put(height-1, 0, f"[{'R' if state.focus == 'reservations' else 'Q'}] Tab focus | arrows | s sort | w window | Enter details | ? help | q quit", Style.DIM)
+    focus = {"reservations": "R", "queues": "P", "upcoming": "N"}[state.focus]
+    c.put(height-1, 0, f"[{focus}] Tab focus | arrows | g group | s sort | w window | Enter details | q quit", Style.DIM)
     if state.details or state.help:
-        overlay = ["Keys", "Tab focus; arrows select; s sort; w window; q quit; Esc close"]
+        overlay = ["Keys", "Tab: progress / up next / reservations; arrows: select",
+                   "g: recipe/submission progress; s: recipe/reservation sort",
+                   "w: recent window; Enter: details; q: quit; Esc: close",
+                   "Progress counts retained tasks, including failed and cancelled tasks.",
+                   "Up next lists pending tasks in priority/FIFO order; tasks may batch."]
         if state.details:
             reservation = next((r for r in snapshot.reservations if r.id == state.selected_reservation), None)
             if state.focus == "reservations" and reservation:
@@ -323,13 +399,34 @@ def render(snapshot: Snapshot | None, state: UiState, size: tuple[int, int], *,
                 for allocation in reservation.allocations:
                     overlay.append(allocation.device_id+": "+", ".join(f"{k}={v:g}" for k, v in allocation.resources))
                 overlay.append("command: "+" ".join(reservation.command))
+            elif state.focus == "upcoming":
+                task = next((t for t in snapshot.upcoming or () if t.id == state.selected_task), None)
+                overlay = ([f"Task {task.id} | {task.recipe}", f"Submission {task.submission}",
+                            f"Priority {task.priority}; queued {age(task.queued_at, now)}; tasks may batch",
+                            f"cwd: {task.cwd}", "Input"+(" (preview truncated)" if task.truncated else "")+": "+task.input]
+                           if task else ["No queued task selected"])
+            elif state.focus == "queues" and state.progress_group == "submissions":
+                submission = next((s for s in snapshot.submissions or () if s.id == state.selected_submission), None)
+                overlay = ([f"Submission {submission.id} | {submission.recipe}",
+                            f"Created {age(submission.created_at, now)} ago; cwd: {submission.cwd}",
+                            *progress_details(submission.progress, submission.pending)]
+                           if submission else ["No submission selected"])
             elif state.focus == "queues":
                 overlay = [state.selected_recipe or "No recipe selected"]
+                queue = next((q for q in snapshot.queues if q.recipe == state.selected_recipe), None)
+                if queue:
+                    overlay.extend(progress_details(queue.progress, queue.pending))
                 if window and state.selected_recipe:
                     o = window.for_recipe(state.selected_recipe)
-                    overlay.append(f"{o.success} successes; {o.failure} failures; {o.cancelled} cancelled attempts")
+                    overlay.append(f"Last {state.window_minutes}m: {o.success} successes; {o.failure} failures; {o.cancelled} cancelled attempts")
+                matching = [s for s in snapshot.submissions or () if s.recipe == state.selected_recipe]
+                overlay.extend(f"Submission {s.id[:8]}: {progress_text(s.progress)}" for s in matching[:5])
+                if len(matching) > 5:
+                    overlay.append("g switches to submission progress for more rows")
             else:
                 overlay = ["No reservation selected"]
+        overlay = [part for line in overlay for part in (textwrap.wrap(safe_text(line), width-2,
+                    replace_whitespace=False, drop_whitespace=False) or [""])]
         start = max(5, (height-len(overlay)-3)//2)
         count_lines = min(len(overlay)+2, height-start-1)
         for line in range(count_lines):

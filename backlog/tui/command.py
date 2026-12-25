@@ -45,6 +45,7 @@ def main(argv=None, *, out=None, err=None, stdin=None) -> int:
     parser.add_argument("--size", type=size, default=(100, 32), help="off-screen size in COLSxROWS")
     parser.add_argument("--select", help="stable reservation identity to highlight")
     parser.add_argument("--window", type=int, choices=(15, 60, 1440), default=15)
+    parser.add_argument("--group", choices=("recipes", "submissions"), default="recipes", help="progress grouping; press g to switch in the TUI")
     parser.add_argument("--frame", type=int, default=0, help="replay step to render, including earlier steps")
     parser.add_argument("--age", type=float, default=0, help="advance the mock display clock by seconds")
     parser.add_argument("--interval", type=float, default=1, help="snapshot poll seconds")
@@ -66,7 +67,7 @@ def main(argv=None, *, out=None, err=None, stdin=None) -> int:
             parser.error("interactive mode requires a TTY; use --format text or --format svg to render off-screen")
     except SystemExit as exc:
         return int(exc.code or 0)
-    state = UiState(selected_reservation=args.select, window_minutes=args.window)
+    state = UiState(selected_reservation=args.select, window_minutes=args.window, progress_group=args.group)
     try:
         source = MockSource.load(args.mock, loop=args.loop) if args.mock else LiveSource(args.socket, timeout=args.timeout)
         initial = None if args.mock else source.fetch()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import socket
 import threading
 import time
@@ -149,5 +150,16 @@ def build(conn, resource_data: dict, *, scheduler="running", commands=None, leas
     error = resource_data.get("resources_error")
     if unsampled and not error:
         error = f"{unsampled} running lease(s) awaiting reserved sample"
+    for row in [*rows["queues"], *rows["submissions"]]:
+        row["progress"] = {key: row.pop(key) for key in ("total", "running_tasks", "success", "failure", "cancelled")}
+        row.pop("submission_count", None)
+    upcoming = []
+    for row in rows["upcoming"]:
+        raw = row.pop("args_json")
+        text = raw if row["truncated"] else shlex.join(json.loads(raw))
+        row["input"] = text[:512]
+        row["truncated"] = bool(row["truncated"] or len(text)>512)
+        upcoming.append(row)
     return dict(resource_data, version=1, captured_at=captured, host=socket.gethostname(), resources_error=error,
-                scheduler=scheduler, reservations=leases, queues=rows["queues"], windows=rows["windows"])
+                scheduler=scheduler, reservations=leases, queues=rows["queues"], windows=rows["windows"],
+                upcoming=upcoming, submissions=rows["submissions"], submission_count=rows["submission_count"])

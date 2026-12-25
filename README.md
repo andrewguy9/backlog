@@ -48,10 +48,28 @@ oldest wait times and recent task outcomes. It refreshes once a second.
 Select a reservation to highlight its share of each device's memory and
 compute budgets; press `w` to cycle the 15-minute, 1-hour and 24-hour windows.
 
+The **Up next** table lists pending task inputs in priority/FIFO order,
+with their priority, wait time and submission. The **Progress** table shows
+done/total tasks, a percentage and a progress bar per recipe. Press `g` to
+switch to individual submissions, or start with `--group submissions`.
+Tab cycles progress, up next and active reservations; arrows select and
+Enter opens details. Larger terminals show more rows; all three tables fit
+at 80×24 with four devices.
+
+Progress counts retained task rows: successful, failed and cancelled tasks
+are done. Resubmitting reopens a task, and clearing removes it from the
+progress denominator. Recent outcome rates still count completed attempts,
+including earlier failures on retries. The queue preview includes the first
+100 pending tasks; submission progress includes up to 100 submissions, with
+active work first. Preview limits are labelled; recipe and queue totals
+include all tasks. Pending tasks may be combined into one invocation by
+batching, so the queue is an ordered task list rather than a run forecast.
+
 ```sh
 backlog top
 backlog top --socket /run/backlog/backlogd.sock
 backlog top --format text
+backlog top --group submissions
 ```
 
 After installing this update, restart `backlogd` with your usual service or

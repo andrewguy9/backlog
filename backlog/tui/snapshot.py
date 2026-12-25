@@ -71,12 +71,59 @@ class Reservation:
 
 
 @dataclass(frozen=True)
+class Progress:
+    total: int
+    running_tasks: int
+    success: int
+    failure: int
+    cancelled: int
+
+    @property
+    def done(self) -> int:
+        return self.success+self.failure+self.cancelled
+
+    @classmethod
+    def from_dict(cls, data: dict | None) -> Progress | None:
+        if data is None:
+            return None
+        result = cls(*(count(data[key]) for key in ("total", "running_tasks", "success", "failure", "cancelled")))
+        if result.done+result.running_tasks > result.total:
+            raise ValueError("progress counts exceed total tasks")
+        return result
+
+
+@dataclass(frozen=True)
 class Queue:
     recipe: str
     priority: int
     runs: int
     pending: int
     oldest_queued_at: datetime | None
+    progress: Progress | None = None
+
+
+@dataclass(frozen=True)
+class UpcomingTask:
+    id: str
+    submission: str
+    recipe: str
+    priority: int
+    queued_at: datetime | None
+    input: str
+    cwd: str
+    truncated: bool = False
+
+
+@dataclass(frozen=True)
+class SubmissionProgress:
+    id: str
+    recipe: str
+    priority: int
+    runs: int
+    pending: int
+    created_at: datetime | None
+    cwd: str
+    progress: Progress | None
 
 
 @dataclass(frozen=True)
@@ -112,6 +159,9 @@ class Snapshot:
     queues: tuple[Queue, ...]
     windows: tuple[Window, ...]
     resources_error: str | None = None
+    upcoming: tuple[UpcomingTask, ...] | None = None
+    submissions: tuple[SubmissionProgress, ...] | None = None
+    submission_count: int | None = None
 
     def window(self, minutes: int) -> Window | None:
         return next((w for w in self.windows if w.minutes == minutes), None)
@@ -135,7 +185,13 @@ class Snapshot:
                   for name, value in a["resources"].items())) for a in r["allocations"]),
         ) for r in data["reservations"])
         queues = tuple(Queue(q["recipe"], int(q["priority"]), count(q["runs"]), count(q["pending"]),
-                             timestamp(q.get("oldest_queued_at"))) for q in data["queues"])
+                             timestamp(q.get("oldest_queued_at")), Progress.from_dict(q.get("progress"))) for q in data["queues"])
+        upcoming = None if data.get("upcoming") is None else tuple(UpcomingTask(
+            t["id"], t["submission"], t["recipe"], int(t["priority"]), timestamp(t.get("queued_at")),
+            t["input"], t["cwd"], bool(t.get("truncated", False))) for t in data["upcoming"])
+        submissions = None if data.get("submissions") is None else tuple(SubmissionProgress(
+            s["id"], s["recipe"], int(s["priority"]), count(s["runs"]), count(s["pending"]),
+            timestamp(s.get("created_at")), s["cwd"], Progress.from_dict(s.get("progress"))) for s in data["submissions"])
         windows = tuple(Window(count(w["minutes"]),
             None if w.get("covered_seconds") is None else number(w["covered_seconds"]),
             tuple(Outcomes(o["recipe"], count(o["success"]), count(o["failure"]), count(o["cancelled"]))
@@ -143,6 +199,8 @@ class Snapshot:
         for values, label in (([d.id for d in devices], "device"),
                               ([r.id for r in reservations], "reservation"),
                               ([q.recipe for q in queues], "recipe"),
+                              ([t.id for t in upcoming or ()], "upcoming task"),
+                              ([s.id for s in submissions or ()], "submission"),
                               ([w.minutes for w in windows], "window")):
             if len(values) != len(set(values)):
                 raise ValueError(f"duplicate {label} identity")
@@ -156,5 +214,13 @@ class Snapshot:
         for window in windows:
             if not window.minutes or len({o.recipe for o in window.outcomes}) != len(window.outcomes):
                 raise ValueError("invalid outcome window")
+        for row in (*queues, *(submissions or ())):
+            if row.progress and row.progress.total != row.pending+row.progress.running_tasks+row.progress.done:
+                raise ValueError("progress total does not match task states")
+        submission_count = (None if submissions is None else
+                            count(data.get("submission_count", len(submissions))))
+        if submission_count is not None and submission_count < len(submissions):
+            raise ValueError("submission count is smaller than the preview")
         return cls(captured, timestamp(data.get("resources_at")), data["host"], data["scheduler"],
-                   devices, reservations, queues, windows, data.get("resources_error"))
+                   devices, reservations, queues, windows, data.get("resources_error"),
+                   upcoming, submissions, submission_count)

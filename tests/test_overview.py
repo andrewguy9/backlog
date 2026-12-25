@@ -123,6 +123,58 @@ def test_overview_correlates_batch_and_multidevice_lease_and_preserves_external(
     assert "awaiting reserved sample" in retry.resources_error
 
 
+def current(conn):
+    return Snapshot.from_dict(overview.build(conn, {"devices": [], "reservations": [], "resources_at": None}))
+
+
+def test_up_next_matches_scheduler_priority_fifo_and_progress_groups(conn):
+    low, high = make_type("low"), make_type("high", priority=10)
+    for t in (low, high):
+        db.put_type(conn, t, False)
+    low_sid = db.create_submission(conn, low, "/low", [["old-low"], ["done-low"]])
+    high_sid = db.create_submission(conn, high, "/high", [["first"], ["second"], ["third"], ["cancel"]])
+    db.create_submission(conn, low, "/other", [["new-low"]])
+    old, done = db.tasks(conn, ByType("low"))[:2]
+    a, b, running, cancelled = db.tasks(conn, ByType("high"))
+    db.try_claim(conn, [done], 1, "/done")
+    db.finish(conn, [(done, State.FAILURE, 1, None)])
+    db.try_claim(conn, [running], 2, "/running")
+    db.cancel_rows(conn, [cancelled])
+    result = current(conn)
+    assert [t.id for t in result.upcoming] == [a.id, b.id, old.id, db.tasks(conn, ByType("low"))[-1].id]
+    assert result.upcoming[0].id == db.head(conn).id
+    assert result.upcoming[0].input == "first" and result.upcoming[0].cwd == "/high"
+    recipes = {q.recipe: q for q in result.queues}
+    assert (recipes["high"].progress.total, recipes["high"].progress.done, recipes["high"].pending) == (4, 1, 2)
+    assert recipes["high"].progress.running_tasks == 1
+    assert recipes["low"].progress.failure == 1
+    submissions = {s.id: s for s in result.submissions}
+    assert submissions[low_sid].progress.total == 2
+    assert submissions[high_sid].progress.cancelled == 1
+    # A resubmission reopens one task; the earlier failure remains in attempt metrics.
+    db.resubmit_rows(conn, [db.get_task(conn, done.id)], batch=False)
+    result = current(conn)
+    assert next(q for q in result.queues if q.recipe == "low").progress.done == 0
+    assert result.window(15).for_recipe("low").failure == 1
+    db.cancel_rows(conn, [db.get_task(conn, old.id)])
+    db.clear(conn, ByType("low"), [State.CANCELLED])
+    assert next(q for q in current(conn).queues if q.recipe == "low").progress.total == 2
+
+
+def test_queue_preview_is_bounded_and_large_inputs_are_marked_truncated(conn):
+    t = make_type()
+    db.put_type(conn, t, False)
+    first = db.create_submission(conn, t, "/", [["x"*6000]])
+    for i in range(db.OVERVIEW_LIMIT):
+        db.create_submission(conn, t, "/", [[str(i)]])
+    result = current(conn)
+    assert result.queues[0].pending == db.OVERVIEW_LIMIT+1
+    assert len(result.upcoming) == len(result.submissions) == db.OVERVIEW_LIMIT
+    assert result.submission_count == db.OVERVIEW_LIMIT+1
+    assert result.upcoming[0].submission == first
+    assert result.upcoming[0].truncated and len(result.upcoming[0].input) <= 512
+
+
 def test_sampler_keeps_last_good_data_and_never_blocks_overview(conn):
     entered, release = threading.Event(), threading.Event()
     def blocked(_):

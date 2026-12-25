@@ -300,13 +300,22 @@ budget before this can be presented as a measured partition.
 **TUI decision:** `backlog top` refreshes in place every second and keeps the
 machine summary, recent-results summary and reservation grid at the top.
 Queue summaries and running work are visible underneath on the same screen.
+An **Up next** table shows pending inputs in priority/FIFO task order, with
+wait times and submission identities. A **Progress** table shows done/total,
+percentage and a bar, with `g` switching between recipes and submissions.
+Done includes successes, failures and cancellations among retained task rows;
+retrying reopens a task and clearing removes it from these totals. Recent
+attempt rates retain their separate windowed meaning. Task and submission
+previews are bounded and labelled; queue and recipe totals remain complete.
 Resources remain columns in the device grid; active reservations use the
 separate table described above. Selection, keyboard focus and sorting survive
 refreshes; a refresh does not jump the cursor or reset the current view.
 
 The first milestone supports inspection:
 
-- `Tab` moves keyboard focus between the visible queue and reservation tables.
+- `Tab` moves keyboard focus between progress, up next and active reservations.
+- `g` switches progress between recipes and individual submissions, preserving
+  each group's selection.
 - Arrow keys move the selection; `s` cycles relevant sort orders. Queues
   support priority, depth and oldest wait; reservations support elapsed age.
   Moving the reservation selection updates the linked budget-bar highlights.

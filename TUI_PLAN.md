@@ -28,8 +28,9 @@ defaults to interactive mode. `--format text`, `--format svg` or `--output`
 selects a single off-screen frame. Mock mode loads only standard-library
 dependencies; script parsing is imported when a command needs it.
 
-UI state holds the selected reservation and recipe identities, focused
-table, sort orders, statistics window and details/help visibility. Data
+UI state holds the selected reservation, recipe, submission and pending-task
+identities, progress grouping, focused table, sort orders, statistics window
+and details/help visibility. Data
 refreshes reconcile identities without resetting sort or focus. If a lease
 ends, clear its selection; do not select a different lease using the same
 devices or table position. Budget segments have a stable identity order.
@@ -47,6 +48,10 @@ version-1 example of the overview payload:
   A lease can span multiple devices; multiple leases can share one device.
 - Per-recipe priority, running-process count, pending count and oldest
   current queue-entry time.
+- Current task progress per recipe and submission: total, running tasks,
+  successes, failures and cancellations. Done is the sum of terminal states.
+- A bounded pending-task preview, ordered by the scheduler's priority/FIFO
+  rule, including task/submission identities, wait time, cwd and input preview.
 - Recent outcomes for all three windows, including the recorded coverage
   duration. Window switching is local and needs no extra request.
 
@@ -61,6 +66,22 @@ by the recorded minutes, capped at the selected window length. Cancellations
 are separate. Zero completions give `--` percentages and a zero rate when
 coverage is known. Unknown coverage gives unknown rates. Counts remain in
 the recent summary and selection details.
+
+The progress panel switches between recipes and submissions with `g` (or
+`--group submissions` for a saved frame). This counts retained task rows,
+separately from time-windowed attempt outcomes. Retrying reduces done until
+that task finishes again; clearing removes task rows from the denominator.
+Submission rows expose current failure/cancellation counts; recipe rows retain
+the recent percentages and Tasks/Min. Details show both kinds of counts.
+Up next preserves priority descending and task rowid ascending, matching
+`db.head`; a retried task retains its place but gets a new wait start.
+Batching can combine nonadjacent pending tasks into a single invocation.
+
+At the minimum size, each of progress, up next and active reservations has
+one visible row and scrolls with keyboard selection. Additional height is
+shared among the three tables; device budgets stay together above them.
+Each progress group keeps its own selection. A pending task that leaves the
+queue clears its selection without selecting the replacement row.
 
 ## 3. Make rendering reproducible before connecting real data
 
@@ -78,6 +99,10 @@ backlog top --mock tests/fixtures/tui/overview.json \
 # Inspect just the captioner's share of the shared GPU.
 backlog top --mock tests/fixtures/tui/overview.json \
   --select rsv-b2 --format text --size 80x24
+
+# Show progress for individual submissions in the same screen.
+backlog top --mock tests/fixtures/tui/overview.json \
+  --group submissions --format text --size 100x32
 
 # Export the same styled cells for visual review.
 backlog top --mock tests/fixtures/tui/overview.json \
@@ -148,7 +173,7 @@ elapsed monotonic time, avoiding client wall-clock skew. Re-reading an
 unchanged cached snapshot does not reset its age. The polling worker never
 touches curses, and the UI loop never waits for a network response.
 
-The implemented harness supports Tab, arrows, Home/End, `s`, `w`, Enter,
+The implemented harness supports Tab, arrows, Home/End, `g`, `s`, `w`, Enter,
 Escape, `?`, `q` and Ctrl-C. SIGTERM also detaches. Curses restores the
 screen, and a final termios restoration restores the original input flags on
 normal exit and exceptions. Quitting stops observation only.
@@ -189,6 +214,15 @@ history start. Migration starts new history rather than claiming knowledge
 of overwritten attempts; preexisting pending wait times are unknown.
 Restart the updated daemon to migrate; older daemon binaries reject schema 3.
 
+The queue preview and progress fields extend snapshot version 1 additively;
+they require no further database migration. Old clients ignore these fields,
+and new clients label missing fields unknown with a daemon restart hint.
+Recipe totals cover all retained rows. Up next includes the first 100 pending
+tasks, and submission progress includes up to 100 submissions, active first.
+Both limits are explicit in the UI. Input previews are capped at 512
+characters with a truncation flag. A type index supports recipe aggregation;
+all preview/progress queries use the same overview read transaction.
+
 The listener buffers partial nonblocking writes and applies backpressure to
 clients with pending output. Requests/replies are limited to 16 MiB and up
 to 128 connected clients. A peer that stops reading does not hold up other
@@ -216,6 +250,9 @@ Measured device utilization and device-grid scrolling remain later work.
 - Multi-device and shared-device leases highlight only their own allocations.
 - Percentages and Tasks/Min use one window and actual recorded coverage;
   retries retain earlier failures and cancellation does not inflate throughput.
+- Pending tasks follow priority/FIFO across recipes and submissions. Current
+  progress counts a batch's individual tasks, and recipes/submissions agree
+  through retries, cancellation and clearing. Large queues/inputs stay bounded.
 - Polling does not reset focus, sorting or selection; ended leases clear
   their highlight. A lost connection retains a visibly stale last frame.
 - Input and quitting remain responsive during a blocked fetch. Results do

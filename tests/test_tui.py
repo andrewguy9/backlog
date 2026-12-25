@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from backlog.tui.runtime import MockSource, Poller, Received, Session
 from backlog.tui.snapshot import Outcomes, Snapshot, Window
-from backlog.tui.view import Style, UiState, metrics, reconcile, render, update
+from backlog.tui.view import Style, UiState, metrics, progress_text, reconcile, render, update
 
 FIXTURES = Path(__file__).parent / "fixtures" / "tui"
 
@@ -114,6 +114,68 @@ class TuiTests(unittest.TestCase):
         state = update(state, "DOWN", self.snapshot)
         self.assertEqual((state.focus, state.selected_recipe), ("queues", "upscale_1080"))
         self.assertTrue(update(state, "q", self.snapshot).quit)
+
+    def test_progress_and_up_next_fit_minimum_screen_in_both_groupings(self):
+        for group in ("recipes", "submissions"):
+            with self.subTest(group=group):
+                frame = render(self.snapshot, UiState(progress_group=group), (80, 24))
+                for title in ("PROGRESS", "UP NEXT", "ACTIVE RESERVATIONS"):
+                    self.assertIn(title, frame.text())
+                self.assertIn("a12f0001", frame.text())
+                self.assertIn("bhd2/BHD002-8.mp4", frame.text())
+                self.assertIn("46/50 92%" if group == "recipes" else "4/8 50%", frame.text())
+                self.assertIn("q quit", "".join(c.char for c in frame.cells[-1]))
+
+    def test_progress_group_switch_and_queue_navigation_preserve_identities(self):
+        state = UiState(focus="queues", selected_recipe="upscale_1080")
+        state = update(state, "g", self.snapshot)
+        state = update(state, "DOWN", self.snapshot)
+        self.assertEqual(state.selected_submission, "a12f0001-upscale")
+        state = update(state, "g", self.snapshot)
+        self.assertEqual(state.selected_recipe, "upscale_1080")
+        state = update(state, "g", self.snapshot)
+        self.assertEqual(state.selected_submission, "a12f0001-upscale")
+        state = update(state, "TAB", self.snapshot)
+        self.assertEqual(state.focus, "upcoming")
+        state = update(state, "DOWN", self.snapshot)
+        self.assertEqual(state.selected_task, "3a0c6e21")
+        self.assertEqual(update(state, "s", self.snapshot), state)
+        state = replace(state, details=True)
+        self.assertIn("bhd2/BHD002-8.mp4", render(self.snapshot, state, (100, 32)).text())
+        refreshed = reconcile(state, snapshot("completed.json"))
+        self.assertIsNone(refreshed.selected_task)
+        self.assertFalse(refreshed.details)
+        self.assertEqual(refreshed.selected_submission, "a12f0001-upscale")
+
+    def test_progress_counts_tasks_and_old_payloads_report_unknown(self):
+        q = self.snapshot.queues[0]
+        self.assertEqual(progress_text(q.progress).split()[0], "46/50")
+        details = render(self.snapshot, UiState(focus="queues", selected_recipe=q.recipe, details=True), (100, 32)).text()
+        self.assertIn("38 succeeded; 6 failed; 2 cancelled", details)
+        self.assertIn("resubmitting reopens", details)
+        data = json.loads((FIXTURES/"overview.json").read_text())
+        for q in data["queues"]:
+            q.pop("progress")
+        for key in ("upcoming", "submissions", "submission_count"):
+            data.pop(key)
+        old = Snapshot.from_dict(data)
+        frame = render(old, UiState(), (100, 32)).text()
+        self.assertIn("unknown", frame)
+        self.assertIn("Queue preview unavailable", frame)
+        self.assertIsNone(old.upcoming)
+        data["queues"][0]["progress"] = dict(total=1, running_tasks=0, success=0, failure=0, cancelled=0)
+        with self.assertRaisesRegex(ValueError, "progress total"):
+            Snapshot.from_dict(data)
+
+    def test_pending_and_submission_details_escape_terminal_controls(self):
+        upcoming = (replace(self.snapshot.upcoming[0], input="file\x1b[31m\nname"),)
+        hostile = replace(self.snapshot, upcoming=upcoming)
+        state = UiState(focus="upcoming", selected_task=upcoming[0].id, details=True)
+        frame = render(hostile, state, (80, 24))
+        self.assertTrue(all(32 <= ord(c.char) < 127 for row in frame.cells for c in row))
+        self.assertIn("file?[31m?name", frame.text())
+        state = UiState(focus="queues", progress_group="submissions", selected_submission="a12f0001-upscale", details=True)
+        self.assertIn("/work/video", render(self.snapshot, state, (100, 32)).text())
 
     def test_backlog_top_routes_mock_render_without_connecting_to_daemon(self):
         from backlog import cli
