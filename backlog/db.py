@@ -6,6 +6,7 @@ import sqlite3
 import uuid
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 
 from backlog.model import (
     TERMINAL,
@@ -21,7 +22,7 @@ from backlog.model import (
     now,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -63,14 +64,41 @@ CREATE TABLE IF NOT EXISTS tasks (
     cancel_requested INTEGER NOT NULL DEFAULT 0,
     solo             INTEGER NOT NULL DEFAULT 0,
     submitted_at     TEXT    NOT NULL,
+    queued_at        TEXT,
+    attempt          INTEGER NOT NULL DEFAULT 0,
     started_at       TEXT,
     finished_at      TEXT
 );
 CREATE INDEX IF NOT EXISTS tasks_queue ON tasks (state, priority DESC, rowid ASC);
 CREATE INDEX IF NOT EXISTS tasks_submission ON tasks (submission);
+CREATE INDEX IF NOT EXISTS tasks_type ON tasks (type);
+CREATE TABLE IF NOT EXISTS outcomes (
+    task_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    recipe TEXT NOT NULL,
+    run_id TEXT,
+    state TEXT NOT NULL,
+    finished_at TEXT NOT NULL,
+    PRIMARY KEY (task_id, attempt)
+);
+CREATE INDEX IF NOT EXISTS outcomes_time ON outcomes (finished_at);
+"""
+
+# Capture every terminal transition, including orphan sweeps and launch failures,
+# in its caller's transaction. No foreign key: clearing tasks preserves history.
+OUTCOME_TRIGGER = """
+CREATE TRIGGER IF NOT EXISTS record_outcome AFTER UPDATE OF state ON tasks
+WHEN NEW.state IN ('success','failure','cancelled') AND OLD.state != NEW.state
+BEGIN
+    INSERT OR IGNORE INTO outcomes (task_id, attempt, recipe, run_id, state, finished_at) VALUES
+        (NEW.id, NEW.attempt, NEW.type, CASE WHEN OLD.state='in_progress' THEN OLD.log ELSE NULL END,
+         NEW.state, NEW.finished_at);
+    DELETE FROM outcomes WHERE finished_at < strftime('%Y-%m-%dT%H:%M:%S+00:00', NEW.finished_at, '-1 day');
+END
 """
 
 MIN_PREFIX = 4
+OVERVIEW_LIMIT = 100
 
 
 class DbError(Exception):
@@ -95,6 +123,10 @@ MIGRATIONS: dict[int, list[str]] = {
         "ALTER TABLE submissions ADD COLUMN uid INTEGER NOT NULL DEFAULT -1",
         "ALTER TABLE submissions ADD COLUMN user TEXT NOT NULL DEFAULT ''",
     ],
+    2: [
+        "ALTER TABLE tasks ADD COLUMN queued_at TEXT",
+        "ALTER TABLE tasks ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0",
+    ],
 }
 
 
@@ -112,6 +144,8 @@ def init(conn: sqlite3.Connection) -> None:
         conn.execute(
             "INSERT OR REPLACE INTO meta VALUES ('schema_version', :version)", {"version": str(SCHEMA_VERSION)}
         )
+        conn.execute("INSERT OR IGNORE INTO meta VALUES ('history_started_at', :now)", {"now": now()})
+        conn.execute(OUTCOME_TRIGGER)
 
 
 def open_db(path: str) -> sqlite3.Connection:
@@ -195,8 +229,8 @@ def create_submission(conn, t: Type, cwd: str, tasks: list[list[str]], *, uid: i
             {"id": sid, "type": t.name, "cwd": cwd, "uid": uid, "user": user, "created_at": ts},
         )
         conn.executemany(
-            "INSERT INTO tasks (id, submission, type, args, cwd, state, priority, submitted_at)"
-            " VALUES (:id, :submission, :type, :args, :cwd, :state, :priority, :submitted_at)",
+            "INSERT INTO tasks (id, submission, type, args, cwd, state, priority, submitted_at, queued_at)"
+            " VALUES (:id, :submission, :type, :args, :cwd, :state, :priority, :submitted_at, :submitted_at)",
             [
                 {
                     "id": str(uuid.uuid4()), "submission": sid, "type": t.name, "args": dumps(args), "cwd": cwd,
@@ -364,8 +398,9 @@ def resubmit_rows(conn, victims: list[Task], batch: bool) -> None:
         for t in victims:
             n = conn.execute(
                 "UPDATE tasks SET state='pending', exit_code=NULL, signal=NULL, pid=NULL, started_at=NULL,"
-                " finished_at=NULL, cancel_requested=0, solo = :solo WHERE rowid = :rowid AND state = :state",
-                {"solo": 0 if batch else 1, "rowid": t.rowid, "state": str(t.state)},
+                " finished_at=NULL, cancel_requested=0, solo = :solo, queued_at=:now, attempt=attempt+1"
+                " WHERE rowid = :rowid AND state = :state",
+                {"solo": 0 if batch else 1, "rowid": t.rowid, "state": str(t.state), "now": now()},
             ).rowcount
             if n != 1:
                 raise DbError(f"task {t.id[:8]} changed state while resubmitting")
@@ -459,9 +494,10 @@ def finish(conn, outcomes: list[tuple[Task, State, int | None, int | None]]) -> 
             check_transition(State.IN_PROGRESS, state)
             if state == State.PENDING:
                 conn.execute(
-                    "UPDATE tasks SET state='pending', pid=NULL, started_at=NULL, cancel_requested=0"
+                    "UPDATE tasks SET state='pending', pid=NULL, started_at=NULL, cancel_requested=0,"
+                    " queued_at=:now, attempt=attempt+1"
                     " WHERE rowid = :rowid AND state='in_progress'",
-                    {"rowid": t.rowid},
+                    {"rowid": t.rowid, "now": ts},
                 )
             else:
                 conn.execute(
@@ -486,6 +522,65 @@ def fail_pending(conn, batch: list[Task], exit_code: int, log: str | None) -> No
 
 def cancel_requested_rowids(conn) -> set[int]:
     return {r["rowid"] for r in conn.execute("SELECT rowid FROM tasks WHERE state='in_progress' AND cancel_requested=1")}
+
+
+def overview_rows(conn, captured_at: str) -> dict:
+    """One consistent database view; reserved sampling never touches this connection."""
+    captured = datetime.fromisoformat(captured_at)
+    conn.execute("BEGIN")
+    try:
+        running = [dict(r) for r in conn.execute("SELECT * FROM tasks WHERE state='in_progress' ORDER BY rowid")]
+        queues = [dict(r) for r in conn.execute("""
+            SELECT ty.name AS recipe, ty.priority,
+                   COUNT(DISTINCT CASE WHEN t.state='in_progress' THEN t.log END) AS runs,
+                   SUM(CASE WHEN t.state='pending' THEN 1 ELSE 0 END) AS pending,
+                   COUNT(t.id) AS total,
+                   SUM(CASE WHEN t.state='in_progress' THEN 1 ELSE 0 END) AS running_tasks,
+                   SUM(CASE WHEN t.state='success' THEN 1 ELSE 0 END) AS success,
+                   SUM(CASE WHEN t.state='failure' THEN 1 ELSE 0 END) AS failure,
+                   SUM(CASE WHEN t.state='cancelled' THEN 1 ELSE 0 END) AS cancelled,
+                   CASE WHEN SUM(t.state='pending' AND t.queued_at IS NULL) > 0 THEN NULL
+                        ELSE MIN(CASE WHEN t.state='pending' THEN t.queued_at END) END AS oldest_queued_at
+            FROM types ty LEFT JOIN tasks t ON t.type=ty.name
+            GROUP BY ty.name ORDER BY ty.priority DESC, ty.name
+        """)]
+        upcoming = [dict(r) for r in conn.execute("""
+            SELECT id, submission, type AS recipe, priority, queued_at, cwd,
+                   substr(args, 1, 4096) AS args_json, length(args)>4096 AS truncated
+            FROM tasks WHERE state='pending'
+            ORDER BY priority DESC, rowid ASC LIMIT :limit
+        """, {"limit": OVERVIEW_LIMIT})]
+        submissions = [dict(r) for r in conn.execute("""
+            SELECT s.id, s.type AS recipe, s.created_at, s.cwd, ty.priority,
+                   COUNT(*) AS total,
+                   COUNT(DISTINCT CASE WHEN t.state='in_progress' THEN t.log END) AS runs,
+                   SUM(t.state='pending') AS pending, SUM(t.state='in_progress') AS running_tasks,
+                   SUM(t.state='success') AS success, SUM(t.state='failure') AS failure,
+                   SUM(t.state='cancelled') AS cancelled,
+                   COUNT(*) OVER () AS submission_count
+            FROM submissions s JOIN tasks t ON t.submission=s.id JOIN types ty ON ty.name=s.type
+            GROUP BY s.id
+            ORDER BY (SUM(t.state IN ('pending','in_progress'))>0) DESC, ty.priority DESC,
+                     COALESCE(MAX(t.finished_at), s.created_at) DESC, s.id
+            LIMIT :limit
+        """, {"limit": OVERVIEW_LIMIT})]
+        history = conn.execute("SELECT value FROM meta WHERE key='history_started_at'").fetchone()[0]
+        windows = []
+        for minutes in (15, 60, 1440):
+            cutoff = (captured-timedelta(minutes=minutes)).isoformat(timespec="seconds")
+            outcomes = [dict(r) for r in conn.execute("""
+                SELECT recipe, SUM(state='success') AS success, SUM(state='failure') AS failure,
+                       SUM(state='cancelled') AS cancelled FROM outcomes
+                WHERE finished_at >= :cutoff AND finished_at <= :captured
+                GROUP BY recipe ORDER BY recipe
+            """, {"cutoff": cutoff, "captured": captured_at})]
+            windows.append({"minutes": minutes, "covered_seconds": min(minutes*60, max(0,
+                (captured-datetime.fromisoformat(history)).total_seconds())), "outcomes": outcomes})
+        return {"running": running, "queues": queues, "windows": windows,
+                "upcoming": upcoming, "submissions": submissions,
+                "submission_count": submissions[0]["submission_count"] if submissions else 0}
+    finally:
+        conn.execute("ROLLBACK")  # read transaction only
 
 
 def sweep_orphans(conn) -> list[Task]:

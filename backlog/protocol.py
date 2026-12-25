@@ -20,6 +20,7 @@ from typing import Any
 from backlog import model
 
 VERSION = 1
+MAX_MESSAGE = 16 * 1024 * 1024
 
 _DATACLASSES = {c.__name__: c for c in (model.Task, model.Type, model.Submission, model.ByType, model.BySubmission)}
 _ENUMS = {model.State.__name__: model.State}

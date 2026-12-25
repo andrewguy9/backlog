@@ -6,14 +6,13 @@ import os
 import sys
 from typing import IO
 
-from docopt import DocoptExit, docopt
-
-from backlog import __version__, client, db, format, inputs, paths, script, watch
+from backlog import __version__, client, db, format, inputs, paths, watch
 from backlog.model import BySubmission, ByType, Selector, State, Type, now
 
 USAGE = """backlog
 
 Usage:
+    backlog top [<top-options>...]
     backlog type create [--socket=<path>] [--replace] [--priority=<p>] [-N <k>] [-n <k> | -m] [--venv=<dir>] <name> <requirements>
     backlog type list [--socket=<path>]
     backlog type show [--socket=<path>] <name>
@@ -31,6 +30,7 @@ Usage:
     backlog --version
 
 Append -- <script...> to `type create`.
+Run `backlog top --help` for the terminal overview and mock-rendering options.
 
 Options:
     --socket=<path>     backlogd's socket. Defaults to BACKLOG_SOCKET, then the
@@ -100,7 +100,7 @@ def _int(value: str, what: str) -> int:
 
 
 def type_create(conn, args, tail: list[str], out: IO[str]) -> int:
-    from backlog import constraints
+    from backlog import constraints, script
 
     if not tail:
         raise Refused("type create needs -- <script...>")
@@ -163,6 +163,8 @@ def type_show(conn, args, out: IO[str]) -> int:
 
 
 def task_create(conn, args, out: IO[str], err: IO[str], stdin: IO[str] | None) -> int:
+    from backlog import script
+
     t = conn.require_type(args["<type>"])
     try:
         tasks = inputs.tasks_from(
@@ -314,6 +316,12 @@ def main(argv: list[str] | None = None, out: IO[str] | None = None, err: IO[str]
     argv = sys.argv[1:] if argv is None else argv
     out = out or sys.stdout
     err = err or sys.stderr
+    if argv[:1] == ["top"]:
+        from backlog.tui.command import main as top
+
+        return top(argv[1:], out=out, err=err, stdin=stdin)
+    from docopt import DocoptExit, docopt
+
     head, tail = split_script(argv)
     try:
         args = docopt(USAGE, argv=head, version=f"backlog {__version__}")
@@ -322,6 +330,11 @@ def main(argv: list[str] | None = None, out: IO[str] | None = None, err: IO[str]
         return EXIT_USAGE
     except SystemExit:
         return EXIT_OK  # --help / --version printed by docopt
+    if args.get("top"):
+        from backlog.tui.command import main as top
+
+        command_index = head.index("top")
+        return top(head[:command_index]+head[command_index+1:], out=out, err=err, stdin=stdin)
     sock = paths.socket_path(args["--socket"])
     try:
         conn = client.Client(sock)

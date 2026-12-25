@@ -186,11 +186,19 @@ class Shell:
     # -------------------------------------------------------------- loop
 
     def run(self) -> int:
+        from backlog import overview
+
         with runner.sentinel(self.socket_path) as sentinel:
+            sampler = overview.ResourceSampler(self.socket_path)
+            sampler.start()
             wake = self._install_signals()
-            if self.listen:
-                self.listener = server.Listener(server.Server(store.LocalStore(self.conn, self.dbpath)), self.listen)
             try:
+                if self.listen:
+                    local = store.LocalStore(self.conn, self.dbpath, overview_provider=lambda: overview.build(
+                        self.conn, sampler.latest(), scheduler="stopping" if self.state.stopping else "running",
+                        lease_ids={pid: sp.reservation_id for pid, sp in self.children.items()},
+                        commands={pid: sp.child.args for pid, sp in self.children.items()}))
+                    self.listener = server.Listener(server.Server(local), self.listen)
                 while True:
                     for ev in self.events(sentinel):
                         self.step(ev)
@@ -198,6 +206,7 @@ class Shell:
             except _Exit as exc:
                 return exc.code
             finally:
+                sampler.close()
                 self._remove_signals()
                 if self.listener:
                     self.listener.close()
@@ -212,7 +221,7 @@ class Shell:
             return
         timeout = self.poll if not self.state.stopping else min(self.poll, 0.1)
         fds = [wake, *(self.listener.fds() if self.listener else [])]
-        readable, _, _ = select.select(fds, [], [], timeout)
+        readable, writable, _ = select.select(fds, self.listener.write_fds() if self.listener else [], [], timeout)
         if wake in readable:
             try:
                 while os.read(wake, 4096):
@@ -220,7 +229,7 @@ class Shell:
             except BlockingIOError:
                 pass
         if self.listener:
-            self.listener.service([fd for fd in readable if fd != wake])
+            self.listener.service([fd for fd in readable if fd != wake], writable)
 
     def _install_signals(self) -> int:
         r, w = os.pipe()
