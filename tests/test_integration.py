@@ -34,9 +34,9 @@ def wait_for(pred, timeout=10.0, every=0.05):
 class Stack:
     """One reserved and one backlogd in a temp dir, with a short relative socket."""
 
-    def __init__(self, root, ram_mb=256):
+    def __init__(self, root, ram=256):
         self.root = root
-        (root / "cpu.json").write_text(json.dumps({"devices": [{"name": "cpu", "type": "cpu", "ram_mb": ram_mb, "compute_units": 4}]}))
+        (root / "cpu.json").write_text(json.dumps({"devices": [{"name": "cpu", "type": "cpu", "ram": ram, "threads": 4}]}))
         self.env = dict(os.environ, BACKLOG_HOME=str(root / "home"), BACKLOG_SOCKET="./b.sock", RESERVED_SOCKET="./r.sock",
                         PYTHONPATH=os.pathsep.join(filter(None, (str(Path(__file__).resolve().parents[1]), os.environ.get("PYTHONPATH")))))
         self.rsv = None
@@ -137,7 +137,7 @@ def test_live_top_matches_real_batch_allocations_and_keeps_completed_stats(stack
         assert wait_for(allocated_batch)
         snapshot = Snapshot.from_dict(c.overview())
         lease = next(r for r in snapshot.reservations if r.recipe == "top-test")
-        assert len(snapshot.devices) == 1 and lease.amount("cpu", "memory") == 256
+        assert len(snapshot.devices) == 1 and lease.amount("cpu", "ram") == 256
         assert snapshot.queues[0].runs == 1 and snapshot.queues[0].pending == 2
         assert snapshot.queues[0].progress.total == 4
         assert snapshot.queues[0].progress.running_tasks == 2

@@ -50,22 +50,28 @@ def read_reserved(path: str | None, timeout: float = 0.75) -> dict:
     raise ConnectionError("no reserved socket candidates")
 
 
+UNITS = {"ram": "MB"}  # reserved configures ram in MiB; other resources are plain counts
+
+
 def resources(status: dict, captured: str) -> dict:
+    """Shape reserved's open-vocabulary status: a device is a metadata map plus a
+    capacity map keyed by resource name, and an allocation is the device name plus
+    one key per claimed resource. Resource names pass through unchanged."""
     devices = []
     counts: dict[str, int] = {}
     for d in status["devices"]:
-        kind = d["type"]
+        kind = d["metadata"].get("type", "device")
         index = counts.get(kind, 0)
         counts[kind] = index+1
         devices.append({"id": d["name"], "name": f"{kind}{index}", "budgets": [
-            {"name": "memory", "capacity": d["ram_mb"], "unit": "MB"},
-            {"name": "compute", "capacity": d["compute_units"], "unit": ""},
+            {"name": name, "capacity": capacity, "unit": UNITS.get(name, "")}
+            for name, capacity in sorted(d["capacity"].items())
         ]})
     leases = []
     for r in status["reservations"]:
-        allocations = [{"device_id": a["name"], "resources": {
-            "memory": a["ram_mb"], "compute": a["compute_units"],
-        }} for a in r["allocations"]]
+        allocations = [{"device_id": a["name"],
+                        "resources": {name: amount for name, amount in a.items() if name != "name"}}
+                       for a in r["allocations"]]
         if r["label"] == "backlogd" and all(not any(a["resources"].values()) for a in allocations):
             continue  # the daemon's zero-size liveness sentinel
         leases.append({"id": r["id"], "work": r["label"],

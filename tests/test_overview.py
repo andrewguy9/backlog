@@ -18,11 +18,11 @@ from tests.conftest import make_type
 
 def status(label="outside", identity="lease-1"):
     return {"devices": [
-        {"name": "gpu:a", "type": "cuda", "ram_mb": 100, "compute_units": 10},
-        {"name": "gpu:b", "type": "cuda", "ram_mb": 200, "compute_units": 20},
+        {"name": "gpu:a", "metadata": {"type": "cuda"}, "capacity": {"ram": 100, "sms": 10}, "available": {"ram": 75, "sms": 8}},
+        {"name": "gpu:b", "metadata": {"type": "cuda"}, "capacity": {"ram": 200, "sms": 20}, "available": {"ram": 150, "sms": 16}},
     ], "reservations": [{"id": identity, "label": label, "created_at": 1700000000,
-        "allocations": [{"name": "gpu:a", "ram_mb": 25, "compute_units": 2},
-                        {"name": "gpu:b", "ram_mb": 50, "compute_units": 4}]}]}
+        "allocations": [{"name": "gpu:a", "ram": 25, "sms": 2},
+                        {"name": "gpu:b", "ram": 50, "sms": 4}]}]}
 
 
 def window(conn, at="2026-12-24T01:02:00+00:00"):
