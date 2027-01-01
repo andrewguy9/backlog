@@ -397,14 +397,12 @@ run's log and `--all` prints every run. Tasks in a batch share one log file.
 ## Installation
 
 backlog is a Python package with three dependencies: `docopt-ng`, `reserved`
-and `parsemonad`. Install `backlogd` so that everyone who shares the hardware
-submits to the same queue: priority is only scheduled across the tasks one
-daemon can see. [INSTALL.md](INSTALL.md) has the recipes, a machine-wide
-systemd service for shared boxes and a per-user systemd service or launchd
-agent for single-user ones, each with verification, upgrade and removal
-steps. The short, per-user version:
+and `parsemonad`. One `backlogd` per user, started in a terminal; there are
+no service files in this release. [INSTALL.md](INSTALL.md) has the install,
+run, verify, upgrade and remove steps. The short version:
 
 ```bash
+install -d -m 0700 "$HOME/.backlog"
 python3 -m venv ~/.local/share/backlog/venv
 ~/.local/share/backlog/venv/bin/python -m pip install .
 export PATH="$HOME/.local/share/backlog/venv/bin:$PATH"
@@ -412,9 +410,8 @@ export PATH="$HOME/.local/share/backlog/venv/bin:$PATH"
 
 Run `backlogd` on the machine that runs `reserved`, pointed at the same
 `reserved` socket. The CLI never touches the database; it talks to `backlogd`
-over a Unix socket, found via `--socket`, else `BACKLOG_SOCKET`, else the
-machine-wide `/run/backlog/backlogd.sock` if it exists, else
-`$XDG_RUNTIME_DIR/backlogd.sock`. Every `backlog` command needs the daemon
+over a Unix socket, found via `--socket`, else `BACKLOG_SOCKET`, else
+`<data dir>/backlogd.sock`. Every `backlog` command needs the daemon
 running and exits 3 with `backlogd is not running` otherwise.
 
 ## Command reference
@@ -564,9 +561,8 @@ a41c0f77  upscale     maria   2026-12-02 13:50  40/40   0 failed
 
 The columns are the short submission id, type, the user who submitted,
 creation time, finished tasks over total, and the failed count (cancelled
-tasks count as failed). On a machine-wide queue the user column is how you
-tell whose work is whose.
-This is how to recover an id after `task create --async`. A submission
+tasks count as failed). The user column records the UID's account name at
+submission time. This is how to recover an id after `task create --async`. A submission
 disappears from the list once `task clear` has removed its last task.
 
 ### `backlogd`
@@ -579,7 +575,7 @@ backlogd [-t] [--db=<path>] [--listen=<path>] [--poll=<seconds>] [--socket=<path
 |--------------------------|---------|
 | `-t`                     | Echo each command line to stderr as it starts, like `parallel -t`. |
 | `--db=<path>`            | Path to the sqlite database. Defaults to `BACKLOG_DB`, else `BACKLOG_HOME/backlog.db`, else the data directory. Only the daemon opens it. |
-| `--listen=<path>`        | Socket the `backlog` CLI connects to. Defaults to `BACKLOG_SOCKET`, else the machine-wide or per-user runtime socket. |
+| `--listen=<path>`        | Socket the `backlog` CLI connects to. Defaults to `BACKLOG_SOCKET`, else `<data dir>/backlogd.sock`. Its directory must be private. |
 | `--poll=<seconds>`       | How often to retry a refused reservation and check for new tasks. Default 1. |
 | `--socket=<path>`        | The `reserved` socket, if it is not at the default location. |
 | `--kill-grace=<seconds>` | How long a task gets after SIGTERM before SIGKILL, on cancel or shutdown. Default 10. |
@@ -589,14 +585,20 @@ prefix works.
 
 ## Daemon
 
-`backlogd` runs as a systemd service on Linux, machine-wide or per user, as a
-launchd agent on macOS, or directly from the command line. One daemon per
-queue; the queue should be as wide as the hardware it schedules. The CLI
-reaches the daemon only through its socket, and the daemon records who
-submitted from the kernel's peer credentials, never from anything the CLI
-sends. On a shared machine every task runs as the daemon's account and every
-submitter can see and manage every task; see the trust model in
+`backlogd` runs from the command line, as you, for as long as its terminal
+does. It serves one user: the **single-user policy** has three checks. The
+daemon accepts a socket connection only from its own uid, which it reads from
+the kernel's peer credentials. The scheduler and every job-state operation
+select only that uid's rows, including the startup sweep; other users' work
+is left untouched. Before launching, the daemon also checks that the type
+and every task in the batch have its uid. The CLI cannot name an identity in
+a request; owners are recorded by the daemon from the connection. An owned
+task referencing a missing or foreign type fails with exit 126. Other
+policies may follow; none are implemented. See
 [INSTALL.md](INSTALL.md).
+
+Type names are unique within a user: two users may each have a type called
+`transcribe` in the same database, with independent scripts and priority.
 
 Tasks are recorded in a local sqlite file and move through a state machine:
 
@@ -641,9 +643,8 @@ if `backlogd` itself crashes.
 If `reserved` restarts, every lease is lost and backlog can no longer promise
 collision avoidance. To notice this, `backlogd` holds one zero-size sentinel
 reservation of its own and checks it on every pass. When the sentinel
-expires, `backlogd` kills its children and exits non-zero. The service
-manager can restart it, and the startup sweep below marks the interrupted
-tasks as failed.
+expires, `backlogd` kills its children and exits non-zero. Start it again,
+and the startup sweep below marks the interrupted tasks as failed.
 
 ### Single daemon
 
@@ -670,7 +671,7 @@ portable equivalent, so on macOS a crashed daemon can leave orphans running.
 ```
 lock     = flock(db_path + ".lock", exclusive)   # exit if already held
 db       = open(db_path)
-sentinel = Reservation("backlogd", DeviceConstraint("cpu")).__enter__()
+sentinel = Reservation("backlogd", DeviceConstraint()).__enter__()   # any device, zero of it
 
 # startup sweep
 for task in db.tasks(state=in_progress):

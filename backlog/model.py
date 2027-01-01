@@ -61,13 +61,14 @@ class Type:
     fill: bool
     venv: str | None
     created_at: str
+    uid: int = -1  # the owner; set by the daemon from the connection, never by the client
 
     @classmethod
     def from_row(cls, r) -> "Type":
         return cls(
             name=r["name"], requirements=r["requirements"], script=json.loads(r["script"]),
             arity=r["arity"], priority=r["priority"], max_args=r["max_args"], fill=bool(r["fill"]),
-            venv=r["venv"], created_at=r["created_at"],
+            venv=r["venv"], created_at=r["created_at"], uid=r["uid"],
         )
 
     def tasks_per_invocation(self) -> int | None:
@@ -96,6 +97,7 @@ class Task:
     submitted_at: str
     started_at: str | None
     finished_at: str | None
+    uid: int = -1  # the submitter, copied from the submission so a row carries its owner
 
     @classmethod
     def from_row(cls, r) -> "Task":
@@ -105,6 +107,7 @@ class Task:
             exit_code=r["exit_code"], signal=r["signal"], pid=r["pid"], log=r["log"],
             cancel_requested=bool(r["cancel_requested"]), solo=bool(r["solo"]),
             submitted_at=r["submitted_at"], started_at=r["started_at"], finished_at=r["finished_at"],
+            uid=r["uid"],
         )
 
 

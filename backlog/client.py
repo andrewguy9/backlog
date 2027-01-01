@@ -5,7 +5,7 @@ from __future__ import annotations
 import socket
 from typing import Any
 
-from backlog import db, protocol, store
+from backlog import db, paths, policy, protocol, store
 from backlog.model import IllegalTransition
 
 _ERRORS = {"DbError": db.DbError, "SchemaTooNew": db.SchemaTooNew, "IllegalTransition": IllegalTransition}
@@ -22,6 +22,9 @@ class ServerError(Exception):
 class Client:
     def __init__(self, path: str) -> None:
         self.path = path
+        problem = paths.socket_path_problem(path)
+        if problem:
+            raise DaemonNotRunning(problem)
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             self.sock.connect(path)
@@ -31,6 +34,15 @@ class Client:
         except PermissionError as exc:
             self.sock.close()
             raise DaemonNotRunning(f"cannot connect to backlogd at {path}: permission denied") from exc
+        try:
+            uid = protocol.peer_uid(self.sock)
+        except OSError as exc:
+            self.sock.close()
+            raise DaemonNotRunning(f"cannot identify backlogd at {path}: {exc}") from exc
+        refusal = policy.server_refusal(uid, policy.daemon_uid())
+        if refusal:
+            self.sock.close()
+            raise DaemonNotRunning(f"{refusal} (at {path})")
         self.rfile = self.sock.makefile("rb")
         self.rid = 0
 

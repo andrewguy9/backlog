@@ -22,7 +22,7 @@ from typing import IO
 
 from docopt import DocoptExit, docopt
 
-from backlog import __version__, db, paths, runner, server, store
+from backlog import __version__, db, paths, policy, runner, server, store
 from backlog.machine import (
     Machine, View, Event, Command, Tick, ChildExited, Launched, Refused, SpawnFailed, ReservedGone,
     SentinelExpired, Claimed, ClaimFailed, PendingFailed, StopRequested, ReserveAndSpawn, Signal, Claim,
@@ -40,7 +40,7 @@ Options:
     -t                  Echo each command line to stderr as it starts.
     --db=<path>         SQLite database. Defaults to BACKLOG_DB or the data dir.
     --listen=<path>     Socket the `backlog` CLI connects to. Defaults to
-                        BACKLOG_SOCKET or the runtime dir (see INSTALL.md).
+                        BACKLOG_SOCKET or the private data dir (see INSTALL.md).
     --poll=<seconds>    Seconds between scheduler passes [default: 1].
     --socket=<path>     reserved socket; passed through to the SDK.
     --kill-grace=<seconds>
@@ -58,12 +58,16 @@ class _Exit(Exception):
 
 class Shell:
     def __init__(
-        self, conn, dbpath: str, *, listen: str | None = None, socket_path: str | None = None, trace: bool = False,
-        poll: float = 1.0, kill_grace: float = KILL_GRACE, err: IO[str] | None = None,
+        self, conn, dbpath: str, *, uid: int, listen: str | None = None, socket_path: str | None = None,
+        trace: bool = False, poll: float = 1.0, kill_grace: float = KILL_GRACE, err: IO[str] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        """`uid` is who this daemon is, and so whose rows it schedules and whose
+        identity its tasks run with. main() asks policy.daemon_uid() once and
+        passes it in; nothing below asks again."""
         self.conn = conn
         self.dbpath = dbpath
+        self.uid = uid
         self.listen = listen
         self.listener: server.Listener | None = None
         self.socket_path = socket_path
@@ -71,7 +75,7 @@ class Shell:
         self.poll = poll
         self.clock = clock
         self.err = err or sys.stderr
-        self.state = Machine(kill_grace=kill_grace, env=dict(os.environ))
+        self.state = Machine(kill_grace=kill_grace, env=dict(os.environ), uid=uid)
         self.children: dict[int, runner.Spawned] = {}
         self.stop_flag = False
         self.stop_sent = False
@@ -82,7 +86,7 @@ class Shell:
     # ------------------------------------------------------------ startup
 
     def sweep(self) -> None:
-        orphans = db.sweep_orphans(self.conn)
+        orphans = db.sweep_orphans(self.conn, uid=self.state.uid)
         for t in orphans:
             if t.log:
                 try:
@@ -99,13 +103,13 @@ class Shell:
     # ------------------------------------------------------------- view
 
     def view(self) -> View:
-        head = db.head(self.conn)
-        head_type = db.get_type(self.conn, head.type) if head else None
+        head = db.head(self.conn, uid=self.state.uid)
+        head_type = db.head_type(self.conn, head, uid=self.state.uid) if head else None
         limit = mates_limit(head, head_type)
-        mates = tuple(db.batch_mates(self.conn, head, None if limit < 0 else limit)) if limit else ()
+        mates = tuple(db.batch_mates(self.conn, head, None if limit < 0 else limit, uid=self.state.uid)) if limit else ()
         rowids = [t.rowid for r in self.state.running.values() for t in r.tasks]
-        rows = {t.rowid: t for t in db.tasks_by_rowid(self.conn, rowids)} if rowids else {}
-        return View(head, head_type, mates, frozenset(db.cancel_requested_rowids(self.conn)), rows)
+        rows = {t.rowid: t for t in db.tasks_by_rowid(self.conn, rowids, uid=self.state.uid)} if rowids else {}
+        return View(head, head_type, mates, frozenset(db.cancel_requested_rowids(self.conn, uid=self.state.uid)), rows)
 
     # ---------------------------------------------------------- commands
 
@@ -128,14 +132,14 @@ class Shell:
                 _killpg(pid, sig)
                 return []
             case Claim(batch, pid, log_path):
-                ok = db.try_claim(self.conn, list(batch), pid, log_path)
+                ok = db.try_claim(self.conn, list(batch), pid, log_path, uid=self.state.uid)
                 return [Claimed(pid) if ok else ClaimFailed(pid)]
             case Finish(outcomes):
-                db.finish(self.conn, list(outcomes))
+                db.finish(self.conn, list(outcomes), uid=self.state.uid)
                 return []
             case FailPending(batch, exit_code, log_path, note):
                 path = log_path or runner.spawn_log(self.dbpath, batch[0], [], note or "")
-                db.fail_pending(self.conn, list(batch), exit_code, path)
+                db.fail_pending(self.conn, list(batch), exit_code, path, uid=self.state.uid)
                 return [PendingFailed(batch)]
             case Log(msg):
                 self.log(msg)
@@ -188,9 +192,9 @@ class Shell:
     def run(self) -> int:
         with runner.sentinel(self.socket_path) as sentinel:
             wake = self._install_signals()
-            if self.listen:
-                self.listener = server.Listener(server.Server(store.LocalStore(self.conn, self.dbpath)), self.listen)
             try:
+                if self.listen:
+                    self.listener = server.Listener(server.Server(store.LocalStore(self.conn, self.dbpath, self.uid)), self.listen, log=self.log)
                 while True:
                     for ev in self.events(sentinel):
                         self.step(ev)
@@ -253,11 +257,12 @@ def _killpg(pid: int, sig: int) -> None:
             pass
 
 
-def acquire_lock(path: str) -> int:
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+def acquire_lock(path: str, uid: int) -> int:
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
+        paths.require_private_file(path, uid)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+    except BaseException:
         os.close(fd)
         raise
     return fd
@@ -277,26 +282,42 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError:
         print("backlogd: --poll and --kill-grace must be numbers", file=sys.stderr)
         return 2
+    uid = policy.daemon_uid()
+    refusal = policy.startup_refusal(uid)
+    if refusal:
+        print(f"backlogd: {refusal}", file=sys.stderr)
+        return 1
     dbpath = paths.db_path(args["--db"])
-    paths.ensure_dirs(dbpath)
+    listen = paths.socket_path(args["--listen"])
     try:
-        lock_fd = acquire_lock(paths.lock_path(dbpath))
+        paths.ensure_dirs(dbpath, uid)
+        paths.require_private_dir(os.path.dirname(os.path.abspath(listen)), uid)
+        lock_fd = acquire_lock(paths.lock_path(dbpath), uid)
     except BlockingIOError:
         print(f"backlogd: another backlogd holds {paths.lock_path(dbpath)}", file=sys.stderr)
         return 1
-    conn = db.open_db(dbpath)
-    shell = Shell(
-        conn, dbpath, listen=paths.socket_path(args["--listen"]), socket_path=args["--socket"], trace=bool(args["-t"]),
-        poll=poll, kill_grace=kill_grace,
-    )
-    shell.sweep()
-    try:
-        return shell.run()
-    except sdk.DaemonNotRunningError as exc:
-        print(f"backlogd: reserved unavailable: {exc}", file=sys.stderr)
+    except OSError as exc:
+        print(f"backlogd: {exc}", file=sys.stderr)
         return 1
+    try:
+        conn = db.open_db(dbpath)
+        try:
+            shell = Shell(
+                conn, dbpath, uid=uid, listen=listen, socket_path=args["--socket"],
+                trace=bool(args["-t"]), poll=poll, kill_grace=kill_grace,
+            )
+            shell.sweep()
+            try:
+                return shell.run()
+            except sdk.DaemonNotRunningError as exc:
+                print(f"backlogd: reserved unavailable: {exc}", file=sys.stderr)
+                return 1
+            except OSError as exc:
+                print(f"backlogd: {exc}", file=sys.stderr)
+                return 1
+        finally:
+            conn.close()
     finally:
-        conn.close()
         os.close(lock_fd)
 
 
