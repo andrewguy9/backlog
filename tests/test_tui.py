@@ -168,6 +168,24 @@ class TuiTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "progress total"):
             Snapshot.from_dict(data)
 
+    def test_progress_inputs_are_clipped_and_the_bar_widens_with_the_terminal(self):
+        narrow = render(self.snapshot, UiState(progress_group="submissions"), SMALL).text()
+        wide = render(self.snapshot, UiState(progress_group="submissions"), (160, 40)).text()
+        self.assertIn("4/8 50% [######.......]", narrow)
+        self.assertIn("4/8 50% [################................]", wide)
+        self.assertIn("bhd2/BHD002-7.mp4, bhd2/BHD002-8.mp4, bhd2/BHD002... 4/8", wide)  # clipped by the column
+        self.assertIn("captions/ep02.json, captions/ep03.json  ", render(self.snapshot, UiState(), (160, 40)).text())
+        self.assertIn("Running inputs", render(self.snapshot, UiState(), (160, 40)).text())
+        data = json.loads((FIXTURES/"overview.json").read_text())
+        for row in (*data["queues"], *data["submissions"]):
+            row.pop("inputs", None)
+            row.pop("truncated", None)
+        old = render(Snapshot.from_dict(data), UiState(progress_group="submissions"), (160, 40)).text()
+        self.assertIn("upscale_1080             --  ", old)
+        state = UiState(focus="queues", progress_group="submissions", selected_submission="b24f0001-csp", details=True)
+        self.assertIn("preview truncated): captions/ep02.json", render(self.snapshot, state, (160, 40)).text())
+        self.assertIn("Inputs (running first): unknown", render(Snapshot.from_dict(data), state, (160, 40)).text())
+
     def test_pending_and_submission_details_escape_terminal_controls(self):
         upcoming = (replace(self.snapshot.upcoming[0], input="file\x1b[31m\nname"),)
         hostile = replace(self.snapshot, upcoming=upcoming)

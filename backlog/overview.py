@@ -121,6 +121,13 @@ class ResourceSampler:
         self.thread.join(timeout=1.0)
 
 
+def inputs_preview(args_rows: list[tuple[str, bool]]) -> tuple[str, bool]:
+    """Task argument lists as one shell-quoted line, capped at 512 characters with a truncation flag."""
+    texts = [raw if cut else shlex.join(json.loads(raw)) for raw, cut in args_rows]
+    text = ", ".join(texts)
+    return text[:512], any(cut for _, cut in args_rows) or len(text) > 512
+
+
 def build(conn, resource_data: dict, *, scheduler="running", commands=None, lease_ids=None) -> dict:
     captured = now()
     rows = db.overview_rows(conn, captured)
@@ -156,15 +163,24 @@ def build(conn, resource_data: dict, *, scheduler="running", commands=None, leas
     error = resource_data.get("resources_error")
     if unsampled and not error:
         error = f"{unsampled} running lease(s) awaiting reserved sample"
+    running_inputs: dict[str, list] = {}
+    for t in rows["running"]:
+        running_inputs.setdefault(t["type"], []).append((t["args"], False))
+    submission_inputs: dict[str, list] = {}
+    for row in rows["inputs"]:
+        submission_inputs.setdefault(row["submission"], []).append((row["args_json"], bool(row["truncated"])))
     for row in [*rows["queues"], *rows["submissions"]]:
         row["progress"] = {key: row.pop(key) for key in ("total", "running_tasks", "success", "failure", "cancelled")}
         row.pop("submission_count", None)
+        if "id" in row:
+            previews, covered = submission_inputs.get(row["id"], []), row["progress"]["total"]
+        else:
+            previews, covered = running_inputs.get(row["recipe"], [])[:db.INPUT_PREVIEW], row["progress"]["running_tasks"]
+        row["inputs"], truncated = inputs_preview(previews)
+        row["truncated"] = truncated or len(previews) < covered  # more tasks than the preview names
     upcoming = []
     for row in rows["upcoming"]:
-        raw = row.pop("args_json")
-        text = raw if row["truncated"] else shlex.join(json.loads(raw))
-        row["input"] = text[:512]
-        row["truncated"] = bool(row["truncated"] or len(text)>512)
+        row["input"], row["truncated"] = inputs_preview([(row.pop("args_json"), bool(row["truncated"]))])
         upcoming.append(row)
     return dict(resource_data, version=1, captured_at=captured, host=socket.gethostname(), resources_error=error,
                 scheduler=scheduler, reservations=leases, queues=rows["queues"], windows=rows["windows"],

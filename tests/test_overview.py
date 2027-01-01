@@ -151,6 +151,10 @@ def test_up_next_matches_scheduler_priority_fifo_and_progress_groups(conn):
     submissions = {s.id: s for s in result.submissions}
     assert submissions[low_sid].progress.total == 2
     assert submissions[high_sid].progress.cancelled == 1
+    # Input previews name what is going through: running first, then pending, then finished.
+    assert (submissions[high_sid].inputs, submissions[high_sid].truncated) == ("third, first, second, cancel", False)
+    assert submissions[low_sid].inputs == "old-low, done-low"
+    assert recipes["high"].inputs == "third" and recipes["low"].inputs == ""
     # A resubmission reopens one task; the earlier failure remains in attempt metrics.
     db.resubmit_rows(conn, [db.get_task(conn, done.id)], batch=False)
     result = current(conn)
@@ -173,6 +177,12 @@ def test_queue_preview_is_bounded_and_large_inputs_are_marked_truncated(conn):
     assert result.submission_count == db.OVERVIEW_LIMIT+1
     assert result.upcoming[0].submission == first
     assert result.upcoming[0].truncated and len(result.upcoming[0].input) <= 512
+    wide = next(s for s in result.submissions if s.id == first)
+    assert wide.truncated and len(wide.inputs) <= 512
+    assert all(len(s.inputs) <= 512 for s in result.submissions)
+    many = db.create_submission(conn, t, "/", [[f"file-{i}"] for i in range(db.INPUT_PREVIEW+4)])
+    preview = next(s for s in current(conn).submissions if s.id == many)
+    assert preview.inputs.split(", ") == [f"file-{i}" for i in range(db.INPUT_PREVIEW)] and preview.truncated
 
 
 def test_sampler_keeps_last_good_data_and_never_blocks_overview(conn):

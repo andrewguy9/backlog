@@ -31,8 +31,8 @@
     }
   ],
   "queues": [
-    {"recipe":"upscale_1080","priority":10,"runs":1,"pending":3,"oldest_queued_at":"2026-12-23T16:48:00Z","progress":{"total":50,"running_tasks":1,"success":38,"failure":6,"cancelled":2}},
-    {"recipe":"csp_qwen","priority":0,"runs":1,"pending":140,"oldest_queued_at":"2026-12-23T17:20:00Z","progress":{"total":3000,"running_tasks":2,"success":2800,"failure":50,"cancelled":8}}
+    {"recipe":"upscale_1080","priority":10,"runs":1,"pending":3,"oldest_queued_at":"2026-12-23T16:48:00Z","inputs":"bhd2/BHD002-7.mp4","progress":{"total":50,"running_tasks":1,"success":38,"failure":6,"cancelled":2}},
+    {"recipe":"csp_qwen","priority":0,"runs":1,"pending":140,"oldest_queued_at":"2026-12-23T17:20:00Z","inputs":"captions/ep02.json, captions/ep03.json","progress":{"total":3000,"running_tasks":2,"success":2800,"failure":50,"cancelled":8}}
   ],
   "upcoming": [
     {"id":"3a0c6e21","submission":"a12f0001-upscale","recipe":"upscale_1080","priority":10,"queued_at":"2026-12-23T16:48:00Z","cwd":"/work/video","input":"bhd2/BHD002-8.mp4"},
@@ -43,9 +43,9 @@
     {"id":"next-csp-6","submission":"b24f0001-csp","recipe":"csp_qwen","priority":0,"queued_at":"2026-12-23T17:20:00Z","cwd":"/work/captions","input":"captions/ep06.json"}
   ],
   "submissions": [
-    {"id":"a12f0001-upscale","recipe":"upscale_1080","priority":10,"runs":1,"pending":3,"created_at":"2026-12-23T16:48:00Z","cwd":"/work/video","progress":{"total":8,"running_tasks":1,"success":3,"failure":1,"cancelled":0}},
-    {"id":"b24f0001-csp","recipe":"csp_qwen","priority":0,"runs":1,"pending":140,"created_at":"2026-12-23T17:20:00Z","cwd":"/work/captions","progress":{"total":3000,"running_tasks":2,"success":2800,"failure":50,"cancelled":8}},
-    {"id":"a12f0002-old","recipe":"upscale_1080","priority":10,"runs":0,"pending":0,"created_at":"2026-12-22T13:00:00Z","cwd":"/work/video","progress":{"total":42,"running_tasks":0,"success":35,"failure":5,"cancelled":2}}
+    {"id":"a12f0001-upscale","recipe":"upscale_1080","priority":10,"runs":1,"pending":3,"created_at":"2026-12-23T16:48:00Z","cwd":"/work/video","inputs":"bhd2/BHD002-7.mp4, bhd2/BHD002-8.mp4, bhd2/BHD002-9.mp4, bhd2/BHD002-10.mp4, bhd2/BHD002-3.mp4, bhd2/BHD002-4.mp4, bhd2/BHD002-5.mp4, bhd2/BHD002-6.mp4","progress":{"total":8,"running_tasks":1,"success":3,"failure":1,"cancelled":0}},
+    {"id":"b24f0001-csp","recipe":"csp_qwen","priority":0,"runs":1,"pending":140,"created_at":"2026-12-23T17:20:00Z","cwd":"/work/captions","inputs":"captions/ep02.json, captions/ep03.json, captions/ep04.json, captions/ep05.json, captions/ep06.json, captions/ep07.json, captions/ep08.json, captions/ep09.json","truncated":true,"progress":{"total":3000,"running_tasks":2,"success":2800,"failure":50,"cancelled":8}},
+    {"id":"a12f0002-old","recipe":"upscale_1080","priority":10,"runs":0,"pending":0,"created_at":"2026-12-22T13:00:00Z","cwd":"/work/video","inputs":"bhd1/BHD001-1.mp4, bhd1/BHD001-2.mp4, bhd1/BHD001-3.mp4, bhd1/BHD001-4.mp4, bhd1/BHD001-5.mp4, bhd1/BHD001-6.mp4, bhd1/BHD001-7.mp4, bhd1/BHD001-8.mp4","truncated":true,"progress":{"total":42,"running_tasks":0,"success":35,"failure":5,"cancelled":2}}
   ],
   "submission_count": 3,
   "windows": [

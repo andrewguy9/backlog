@@ -220,7 +220,9 @@ and new clients label missing fields unknown with a daemon restart hint.
 Recipe totals cover all retained rows. Up next includes the first 100 pending
 tasks, and submission progress includes up to 100 submissions, active first.
 Both limits are explicit in the UI. Input previews are capped at 512
-characters with a truncation flag. A type index supports recipe aggregation;
+characters with a truncation flag. Each progress row also carries an input
+preview: a recipe's running task inputs, or a submission's first eight task
+inputs ordered running, pending, finished; the same cap and flag apply. A type index supports recipe aggregation;
 all preview/progress queries use the same overview read transaction.
 
 The listener buffers partial nonblocking writes and applies backpressure to

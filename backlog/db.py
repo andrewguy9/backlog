@@ -99,6 +99,7 @@ END
 
 MIN_PREFIX = 4
 OVERVIEW_LIMIT = 100
+INPUT_PREVIEW = 8  # tasks whose inputs name a submission or recipe in the overview, running first
 
 
 class DbError(Exception):
@@ -564,6 +565,15 @@ def overview_rows(conn, captured_at: str) -> dict:
                      COALESCE(MAX(t.finished_at), s.created_at) DESC, s.id
             LIMIT :limit
         """, {"limit": OVERVIEW_LIMIT})]
+        q, params = _in("submission", (s["id"] for s in submissions))
+        inputs = [dict(r) for r in conn.execute(f"""
+            SELECT submission, substr(args, 1, 4096) AS args_json, length(args)>4096 AS truncated FROM (
+                SELECT submission, args, state, ROW_NUMBER() OVER (
+                    PARTITION BY submission
+                    ORDER BY CASE state WHEN 'in_progress' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END, rowid
+                ) AS position FROM tasks WHERE submission IN {q}
+            ) WHERE position <= :per ORDER BY submission, position
+        """, {**params, "per": INPUT_PREVIEW})] if submissions else []
         history = conn.execute("SELECT value FROM meta WHERE key='history_started_at'").fetchone()[0]
         windows = []
         for minutes in (15, 60, 1440):
@@ -577,7 +587,7 @@ def overview_rows(conn, captured_at: str) -> dict:
             windows.append({"minutes": minutes, "covered_seconds": min(minutes*60, max(0,
                 (captured-datetime.fromisoformat(history)).total_seconds())), "outcomes": outcomes})
         return {"running": running, "queues": queues, "windows": windows,
-                "upcoming": upcoming, "submissions": submissions,
+                "upcoming": upcoming, "submissions": submissions, "inputs": inputs,
                 "submission_count": submissions[0]["submission_count"] if submissions else 0}
     finally:
         conn.execute("ROLLBACK")  # read transaction only

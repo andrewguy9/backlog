@@ -31,6 +31,13 @@ def count(value: Any) -> int:
     return result
 
 
+def inputs_preview(row: dict) -> tuple[str | None, bool]:
+    inputs = row.get("inputs")
+    if inputs is not None and not isinstance(inputs, str):
+        raise ValueError("inputs preview must be text")
+    return inputs, bool(row.get("truncated", False))
+
+
 @dataclass(frozen=True)
 class Budget:
     name: str
@@ -100,6 +107,8 @@ class Queue:
     pending: int
     oldest_queued_at: datetime | None
     progress: Progress | None = None
+    inputs: str | None = None  # running task inputs; None from a daemon that predates the field
+    truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -124,6 +133,8 @@ class SubmissionProgress:
     created_at: datetime | None
     cwd: str
     progress: Progress | None
+    inputs: str | None = None  # task inputs, running first, then pending, then finished
+    truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -185,13 +196,15 @@ class Snapshot:
                   for name, value in a["resources"].items())) for a in r["allocations"]),
         ) for r in data["reservations"])
         queues = tuple(Queue(q["recipe"], int(q["priority"]), count(q["runs"]), count(q["pending"]),
-                             timestamp(q.get("oldest_queued_at")), Progress.from_dict(q.get("progress"))) for q in data["queues"])
+                             timestamp(q.get("oldest_queued_at")), Progress.from_dict(q.get("progress")),
+                             *inputs_preview(q)) for q in data["queues"])
         upcoming = None if data.get("upcoming") is None else tuple(UpcomingTask(
             t["id"], t["submission"], t["recipe"], int(t["priority"]), timestamp(t.get("queued_at")),
             t["input"], t["cwd"], bool(t.get("truncated", False))) for t in data["upcoming"])
         submissions = None if data.get("submissions") is None else tuple(SubmissionProgress(
             s["id"], s["recipe"], int(s["priority"]), count(s["runs"]), count(s["pending"]),
-            timestamp(s.get("created_at")), s["cwd"], Progress.from_dict(s.get("progress"))) for s in data["submissions"])
+            timestamp(s.get("created_at")), s["cwd"], Progress.from_dict(s.get("progress")),
+            *inputs_preview(s)) for s in data["submissions"])
         windows = tuple(Window(count(w["minutes"]),
             None if w.get("covered_seconds") is None else number(w["covered_seconds"]),
             tuple(Outcomes(o["recipe"], count(o["success"]), count(o["failure"]), count(o["cancelled"]))

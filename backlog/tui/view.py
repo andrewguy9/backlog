@@ -226,7 +226,7 @@ def progress_text(progress: Progress | None, width: int = 24) -> str:
         return "0/0 --"
     percent = 100*progress.done//progress.total
     text = f"{progress.done}/{progress.total} {percent}%"
-    cells = min(10, width-len(text)-3)
+    cells = width-len(text)-3  # the bar takes whatever the column leaves after the counts
     if cells >= 3:
         filled = cells*progress.done//progress.total
         text += " ["+"#"*filled+"."*(cells-filled)+"]"
@@ -239,6 +239,25 @@ def progress_details(progress: Progress | None, pending: int) -> list[str]:
     return [f"Retained tasks: {progress.done}/{progress.total} done; {progress.running_tasks} running; {pending} queued",
             f"{progress.success} succeeded; {progress.failure} failed; {progress.cancelled} cancelled",
             "Done includes success, failure and cancellation; resubmitting reopens a task."]
+
+
+def inputs_text(inputs: str | None, truncated: bool, width: int) -> str:
+    """Task input preview clipped to a column, ending in ... whenever anything was left out."""
+    if inputs is None:
+        return "--"
+    text = inputs+("..." if truncated else "")
+    return text if len(text) <= width else text[:max(0, width-3)]+"..."
+
+
+def column_widths(width: int, minimums: list[int], growth: list[tuple[int, int | None]]) -> list[int]:
+    """Each column gets its minimum; spare width goes to growth's columns in order, up to each cap (None: the rest)."""
+    widths = list(minimums)
+    spare = width-sum(minimums)-(len(minimums)-1)
+    for index, cap in growth:
+        grant = max(0, spare if cap is None else min(spare, cap-widths[index]))
+        widths[index] += grant
+        spare -= grant
+    return widths
 
 
 def bar_cells(parts: list[tuple[str | None, float]], capacity: float, width: int,
@@ -352,21 +371,25 @@ def render(snapshot: Snapshot | None, state: UiState, size: tuple[int, int], *,
     upcoming_space = max(1, (free_rows+1)//3)
     reservation_space = max(1, free_rows-queue_space-upcoming_space)
     title = f"PROGRESS{' [focus]' if state.focus == 'queues' else ''} | {state.progress_group} | g group | retained tasks"
+    # The bar widens first, then the inputs preview, then the recipe name; inputs absorb the rest.
     if state.progress_group == "recipes":
+        widths = column_widths(width, [14, 1, 22, 4, 6, 9, 8, 9], [(2, 42), (1, 40), (0, 24), (1, None)])
         qr = []
         for q in queue_rows(snapshot, state):
             values = metrics(window.for_recipe(q.recipe) if window else Outcomes(q.recipe), window)
-            qr.append((q.recipe, (q.recipe, progress_text(q.progress, 22), q.runs, q.pending, *values)))
-        _table(c, y, title, ("Recipe", "Done / Total", "Runs", "Queued", "Success %", "Fail %", "Tasks/Min"),
-               qr, state.selected_recipe, queue_space, [width-65, 22, 4, 6, 9, 8, 10])
+            qr.append((q.recipe, (q.recipe, inputs_text(q.inputs, q.truncated, widths[1]),
+                                  progress_text(q.progress, widths[2]), q.runs, q.pending, *values)))
+        _table(c, y, title, ("Recipe", "Running inputs", "Done / Total", "Runs", "Queued", "Success %", "Fail %", "Tasks/Min"),
+               qr, state.selected_recipe, queue_space, widths)
     else:
-        qr = [(s.id, (s.id[:8], s.recipe, progress_text(s.progress, 22), s.runs, s.pending,
-                      s.progress.failure if s.progress else "--", s.progress.cancelled if s.progress else "--"))
+        widths = column_widths(width, [10, 12, 3, 22, 4, 6, 6, 9], [(3, 42), (2, 40), (1, 24), (2, None)])
+        qr = [(s.id, (s.id[:8], s.recipe, inputs_text(s.inputs, s.truncated, widths[2]), progress_text(s.progress, widths[3]),
+                      s.runs, s.pending, s.progress.failure if s.progress else "--", s.progress.cancelled if s.progress else "--"))
               for s in snapshot.submissions or ()]
         if snapshot.submission_count is not None and snapshot.submission_count > len(qr):
             title = f"PROGRESS{' [focus]' if state.focus == 'queues' else ''} | submissions | first {len(qr)}/{snapshot.submission_count} | g group"
-        _table(c, y, title, ("Submission", "Recipe", "Done / Total", "Runs", "Queued", "Failed", "Cancelled"),
-               qr, state.selected_submission, queue_space, [10, width-63, 22, 4, 6, 6, 9])
+        _table(c, y, title, ("Submission", "Recipe", "Inputs", "Done / Total", "Runs", "Queued", "Failed", "Cancelled"),
+               qr, state.selected_submission, queue_space, widths)
         if not qr:
             c.put(y+2, 0, "Submission progress unavailable; restart backlogd" if snapshot.submissions is None else "No submissions", Style.DIM)
     y += queue_space+3
@@ -409,13 +432,17 @@ def render(snapshot: Snapshot | None, state: UiState, size: tuple[int, int], *,
                 submission = next((s for s in snapshot.submissions or () if s.id == state.selected_submission), None)
                 overlay = ([f"Submission {submission.id} | {submission.recipe}",
                             f"Created {age(submission.created_at, now)} ago; cwd: {submission.cwd}",
-                            *progress_details(submission.progress, submission.pending)]
+                            *progress_details(submission.progress, submission.pending),
+                            "Inputs (running first"+(", preview truncated" if submission.truncated else "")+"): "
+                            + ("unknown" if submission.inputs is None else submission.inputs or "none")]
                            if submission else ["No submission selected"])
             elif state.focus == "queues":
                 overlay = [state.selected_recipe or "No recipe selected"]
                 queue = next((q for q in snapshot.queues if q.recipe == state.selected_recipe), None)
                 if queue:
                     overlay.extend(progress_details(queue.progress, queue.pending))
+                    overlay.append("Running inputs"+(" (preview truncated)" if queue.truncated else "")+": "
+                                   + ("unknown" if queue.inputs is None else queue.inputs or "none"))
                 if window and state.selected_recipe:
                     o = window.for_recipe(state.selected_recipe)
                     overlay.append(f"Last {state.window_minutes}m: {o.success} successes; {o.failure} failures; {o.cancelled} cancelled attempts")

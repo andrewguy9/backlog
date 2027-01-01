@@ -49,8 +49,12 @@ Select a reservation to highlight its share of each device's resources; press `w
 
 The **Up next** table lists pending task inputs in priority/FIFO order,
 with their priority, wait time and submission. The **Progress** table shows
-done/total tasks, a percentage and a progress bar per recipe. Press `g` to
-switch to individual submissions, or start with `--group submissions`.
+done/total tasks, a percentage and a progress bar per recipe, beside the
+inputs of the tasks now running under it. Press `g` to switch to individual
+submissions, or start with `--group submissions`; each submission row previews
+its task inputs, running first, then pending, then finished, so alike
+submissions can be told apart. Previews end in `...` when clipped; Enter shows
+the whole preview. The bar widens with the terminal.
 Tab cycles progress, up next and active reservations; arrows select and
 Enter opens details. Larger terminals show more rows; all three tables fit
 at 80×24 with four devices.
