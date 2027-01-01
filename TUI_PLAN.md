@@ -131,8 +131,8 @@ display clock deterministically.
 
 The renderer uses escaped ASCII for predictable cell widths and neutralizes
 terminal control characters in displayed metadata. Full Unicode cell-width
-support is a separate renderer improvement. The initial four-device layout
-fits 80x24. Smaller terminals get a resize message; all resource types stay
+support is a separate renderer improvement. The mock's four GPUs plus a CPU
+fit 80x25; four devices fit 80x24. Smaller terminals get a resize message; all resource types stay
 in columns. Larger device inventories currently require more rows. Keyboard
 selection scrolls the queue and reservation viewports around the selected
 identity. Device-grid scrolling can be added without changing this renderer

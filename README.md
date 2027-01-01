@@ -45,8 +45,7 @@ The [command reference](#command-reference) explains each option.
 
 `backlog top` shows live device reservations, running batches, queue depths,
 oldest wait times and recent task outcomes. It refreshes once a second.
-Select a reservation to highlight its share of each device's memory and
-compute budgets; press `w` to cycle the 15-minute, 1-hour and 24-hour windows.
+Select a reservation to highlight its share of each device's resources; press `w` to cycle the 15-minute, 1-hour and 24-hour windows.
 
 The **Up next** table lists pending task inputs in priority/FIFO order,
 with their priority, wait time and submission. The **Progress** table shows
@@ -81,6 +80,10 @@ times until they are requeued. Percentages exclude cancellations; Tasks/Min
 counts successful and failed task attempts over the actual recorded window.
 
 The device grid reports reserved capacity. Measured resource use is deferred.
+Its columns are the resource names from the `reserved` config: every device
+has `ram` in MiB, a GPU also has `sms` (streaming multiprocessors) and the CPU
+has `threads`. A device without a column's resource shows `n/a`. Requirements
+use the same names, so `type=cuda,sms=20` and `type=cpu,threads=4` both work.
 Reservation sampling happens outside scheduling; stale reservation data is
 labelled with its own age. A daemon disconnect keeps the last screen visible
 while reconnecting. An unavailable daemon on startup exits with status 3;
@@ -120,7 +123,7 @@ first create a type. A type needs a name, the resources required to run one
 invocation of it, and the script that runs it.
 
 ```
-backlog type create transcribe type=cuda,ram=10000,compute=20 -- whisper {} --output_format txt
+backlog type create transcribe type=cuda,ram=10000,sms=20 -- whisper {} --output_format txt
 ```
 
 The type name is `transcribe`. The requirements are written in the
@@ -373,7 +376,7 @@ packs as many tasks as fit under the system's `ARG_MAX`. The default is one
 task per invocation. The script uses `{}` for the combined arguments:
 
 ```
-backlog type create -n 8 transcribe type=cuda,ram=10000,compute=20 -- whisper {} --output_format txt
+backlog type create -n 8 transcribe type=cuda,ram=10000,sms=20 -- whisper {} --output_format txt
 ```
 
 With a hundred pending tasks this runs `whisper audio/1.wav ... audio/8.wav
@@ -486,7 +489,7 @@ backlog type create [--replace] [--priority=<priority>] [-N <k>] [-n <k> | -m] [
 | Option / argument         | Meaning |
 |---------------------------|---------|
 | `<name>`                  | Name of the type. Tasks refer to it. |
-| `<requirements>`          | Hardware one invocation needs, in the `reserved` constraint DSL, for example `type=cuda,ram=10000,compute=20`. |
+| `<requirements>`          | Hardware one invocation needs, in the `reserved` constraint DSL, for example `type=cuda,ram=10000,sms=20`. |
 | `-- <script>`             | The command and arguments to run. Everything after `--` is kept verbatim as an argument list. See [Scripts and placeholders](#scripts-and-placeholders). |
 | `--replace`               | Overwrite an existing type of the same name. Without it, a duplicate name is an error. Pending tasks pick up the new definition. |
 | `--priority=<priority>`   | Integer, higher runs first. Default 0. Ties run in submission order. |

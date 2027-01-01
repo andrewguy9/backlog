@@ -50,7 +50,7 @@ def read_reserved(path: str | None, timeout: float = 0.75) -> dict:
     raise ConnectionError("no reserved socket candidates")
 
 
-UNITS = {"ram": "MB"}  # reserved configures ram in MiB; other resources are plain counts
+UNITS = {"ram": "MiB"}  # reserved configures ram in MiB; sms and threads are plain counts
 
 
 def resources(status: dict, captured: str) -> dict:

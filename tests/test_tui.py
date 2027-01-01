@@ -15,6 +15,7 @@ from backlog.tui.snapshot import Outcomes, Snapshot, Window
 from backlog.tui.view import Style, UiState, metrics, progress_text, reconcile, render, update
 
 FIXTURES = Path(__file__).parent / "fixtures" / "tui"
+SMALL = (80, 25)  # the mock has five devices (four GPUs and the CPU), one row over 80x24
 
 
 def snapshot(name="overview.json"):
@@ -96,7 +97,7 @@ class TuiTests(unittest.TestCase):
 
     def test_resize_and_terminal_data_are_bounded_and_escaped(self):
         hostile = replace(self.snapshot, host="<host>&\x1b[31m\n", queues=(replace(self.snapshot.queues[0], recipe="long"*100),))
-        for size in ((100, 32), (80, 24), (42, 10)):
+        for size in ((100, 32), SMALL, (42, 10)):
             frame = render(hostile, UiState(), size)
             self.assertEqual((frame.width, frame.height), size)
             self.assertTrue(all(32 <= ord(c.char) < 127 for row in frame.cells for c in row))
@@ -118,7 +119,7 @@ class TuiTests(unittest.TestCase):
     def test_progress_and_up_next_fit_minimum_screen_in_both_groupings(self):
         for group in ("recipes", "submissions"):
             with self.subTest(group=group):
-                frame = render(self.snapshot, UiState(progress_group=group), (80, 24))
+                frame = render(self.snapshot, UiState(progress_group=group), SMALL)
                 for title in ("PROGRESS", "UP NEXT", "ACTIVE RESERVATIONS"):
                     self.assertIn(title, frame.text())
                 self.assertIn("a12f0001", frame.text())
@@ -171,7 +172,7 @@ class TuiTests(unittest.TestCase):
         upcoming = (replace(self.snapshot.upcoming[0], input="file\x1b[31m\nname"),)
         hostile = replace(self.snapshot, upcoming=upcoming)
         state = UiState(focus="upcoming", selected_task=upcoming[0].id, details=True)
-        frame = render(hostile, state, (80, 24))
+        frame = render(hostile, state, SMALL)
         self.assertTrue(all(32 <= ord(c.char) < 127 for row in frame.cells for c in row))
         self.assertIn("file?[31m?name", frame.text())
         state = UiState(focus="queues", progress_group="submissions", selected_submission="a12f0001-upscale", details=True)
@@ -218,7 +219,7 @@ class TuiTests(unittest.TestCase):
                 self.assertIn(message, err.getvalue())
 
     def test_stale_header_replaces_old_text_and_quit_fits_small_screen(self):
-        frame = render(self.snapshot, UiState(), (80, 24), error="offline")
+        frame = render(self.snapshot, UiState(), SMALL, error="offline")
         self.assertEqual("".join(c.char for c in frame.cells[1]).rstrip(), "STALE / DISCONNECTED: offline")
         self.assertIn("q quit", "".join(c.char for c in frame.cells[-1]))
 
@@ -290,7 +291,7 @@ class TuiTests(unittest.TestCase):
             with self.subTest(ending=ending):
                 master, slave = pty.openpty()
                 baseline = termios.tcgetattr(slave)
-                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", SMALL[1], SMALL[0], 0, 0))
                 process = subprocess.Popen(
                     [sys.executable, "-m", "backlog", "top", "--mock", str(FIXTURES/"overview.json"),
                      "--select", "rsv-a1", "--interval", "0.05"],

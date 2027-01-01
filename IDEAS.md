@@ -255,11 +255,12 @@ available for a 15-minute selection, label `6m recorded of 15m` and use those
 across daemon restarts. With complete coverage and no completions, throughput
 is zero; with unavailable history, show unknown.
 
-**Device capacity grid:** rows are devices and columns are resource types.
-Compute budget and GPU memory stay visible together; there is no resource
-tab or selector. Each cell contains the reserved amount over capacity and
-one proportional bar. Other reported device resources can use the same
-layout with their own units.
+**Device capacity grid:** rows are devices and columns are resource names as
+`reserved` configures them. The vocabulary is open and differs by device: every
+device has `ram` in MiB, a GPU adds `sms` and the CPU adds `threads`. All
+resources stay visible together; there is no resource tab or selector. Each
+cell contains the reserved amount over capacity and one proportional bar; a
+device that does not have a column's resource shows `n/a`.
 
 **Active reservation table:** one row is one reservation, with Reservation,
 Work and Elapsed columns. Elapsed is the time the lease has been held.
@@ -349,11 +350,12 @@ reservation snapshot: 1s ago
 last 15m: 58 succeeded, 3 failed, 2 cancelled
 Success: 95.1%  Fail: 4.9%  Tasks/Min: 4.07
 
-device  compute reserved          GPU memory reserved
-GPU 0   [@@@@@@@@..] 84 / 100      [@@@@@@@@@.] 46 / 48 GiB
-GPU 1   [@@@@@@@@..] 84 / 100      [@@@@@@@@@.] 46 / 48 GiB
-GPU 2   [########..] 75 / 100      [#####.....] 22 / 48 GiB
-GPU 3   [..........]  0 / 100      [..........]  0 / 48 GiB
+device  ram reserved                 sms reserved       threads reserved
+cuda0   [@@@@@@@@@.] 47104/49152MiB   [@@@@@@@@..] 84/100  n/a
+cuda1   [@@@@@@@@@.] 47104/49152MiB   [@@@@@@@@..] 84/100  n/a
+cuda2   [#####.....] 22528/49152MiB   [########..] 75/100  n/a
+cuda3   [..........]     0/49152MiB   [..........]  0/100  n/a
+cpu     [##........] 16384/65536MiB   n/a                  [##........] 8/32
 selected rsv-a1: @ selected reservation, # other reserved, . unreserved
 
 recipe        pri  runs  pending  oldest wait  success %  fail %  tasks/min
@@ -371,8 +373,9 @@ Tab focus  arrows select  s sort  w window  Enter details  ? help  q quit
 
 The example uses `@` for the selected reservation, `#` for other reserved
 capacity and `.` for unreserved capacity. The color rendering uses an amber
-selection accent, blue and black. The compute capacity of 100 is an
-illustrative configured budget, not measured GPU activity.
+selection accent, blue and black. The `sms` capacity of 100 is an
+illustrative configured budget, not measured GPU activity; `ram` is the MiB
+figure from the `reserved` config.
 Recent outcome counts and rates use the same window and include retry
 attempts; the two cancelled attempts are separate from the 61 completions.
 
@@ -460,7 +463,7 @@ GPU 0: ... (UUID: GPU-8999ca79-...)
 released; queue resumes
 ```
 
-Scripts work the same way: `backlog reserve type=cuda,ram=46000,compute=84
+Scripts work the same way: `backlog reserve type=cuda,ram=46000,sms=84
 -- ./upscale.sh 1080 in.mp4 out.mp4`. The exit code of `backlog reserve` is
 the command's. While a hold waits, `status` shows it at the top of the queue
 as `hold  type=cuda,ram=20000  waiting 3m  (bash, pid 50112)`.
@@ -521,10 +524,10 @@ race on exit codes, is not worth the saved minute.
 ### User experience examples
 
 ```
-$ backlog recipe create --preemptible upscale_1080 type=cuda,ram=46000,compute=84 -- ./upscale.sh 1080 {1} {1.}_1080.mp4
+$ backlog recipe create --preemptible upscale_1080 type=cuda,ram=46000,sms=84 -- ./upscale.sh 1080 {1} {1.}_1080.mp4
 $ backlog task create --async upscale_1080 bhd2/*.mp4
 submission 9b1e2c7d, 12 tasks
-$ backlog recipe create --priority 10 csp_qwen_urgent type=cuda,ram=10000,compute=50 -- csp --actors {1} --characters {2} --character-assigner {3} {4}
+$ backlog recipe create --priority 10 csp_qwen_urgent type=cuda,ram=10000,sms=50 -- csp --actors {1} --characters {2} --character-assigner {3} {4}
 $ backlog task create csp_qwen_urgent ep04.json cast.json assign.json out/
 [1/1]  2d7a91c0  ep04.json ...  success
 1 succeeded, 0 failed
@@ -577,10 +580,10 @@ history is what makes it cheap.
 ### User experience examples
 
 ```
-$ backlog recipe create upscale_1080 type=cuda,ram=46000,compute=84 -- ./upscale.sh 1080 {1} {1.}_1080.mp4
+$ backlog recipe create upscale_1080 type=cuda,ram=46000,sms=84 -- ./upscale.sh 1080 {1} {1.}_1080.mp4
 $ backlog recipe list
-csp_qwen      type=cuda,ram=10000,compute=50  N=4  csp --actors {1} --characters {2} --character-assigner {3} {4}
-upscale_1080  type=cuda,ram=46000,compute=84  N=1  ./upscale.sh 1080 {1} {1.}_1080.mp4
+csp_qwen      type=cuda,ram=10000,sms=50  N=4  csp --actors {1} --characters {2} --character-assigner {3} {4}
+upscale_1080  type=cuda,ram=46000,sms=84  N=1  ./upscale.sh 1080 {1} {1.}_1080.mp4
 $ backlog task create upscale_1080 bhd2/BHD002-1.mp4
 ```
 
@@ -734,16 +737,16 @@ week of use with named placeholders alone will tell.
 
 ```
 $ backlog recipe create --description "Upscale one video to 1080p; writes <video>_1080.mp4 beside it" \
-    upscale_1080 type=cuda,ram=46000,compute=84 -- ./upscale.sh 1080 {video} {video.}_1080.mp4
+    upscale_1080 type=cuda,ram=46000,sms=84 -- ./upscale.sh 1080 {video} {video.}_1080.mp4
 $ backlog recipe show upscale_1080
 upscale_1080 <video>
   Upscale one video to 1080p; writes <video>_1080.mp4 beside it
-  requires  type=cuda,ram=46000,compute=84
+  requires  type=cuda,ram=46000,sms=84
   runs      ./upscale.sh 1080 {video} {video.}_1080.mp4
 $ upscale_1080 --help
 usage: upscale_1080 <video>...
 Upscale one video to 1080p; writes <video>_1080.mp4 beside it
-requires type=cuda,ram=46000,compute=84; runs ./upscale.sh 1080 {video} {video.}_1080.mp4
+requires type=cuda,ram=46000,sms=84; runs ./upscale.sh 1080 {video} {video.}_1080.mp4
 $ upscale_1080 bhd2/*.mp4
 submission 9b1e2c7d, 12 tasks
 [1/12]  885f5197  bhd2/BHD002-1.mp4  success

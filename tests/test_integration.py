@@ -145,7 +145,7 @@ def test_live_top_matches_real_batch_allocations_and_keeps_completed_stats(stack
         assert snapshot.submissions[0].progress.total == 4
         screen = stack.ok("top", "--format", "text", "--select", lease.id)
         assert "1 backlog runs / 2 tasks | 2 queued" in screen
-        assert "256/256MB" in screen and "top-test" in screen
+        assert "256/256MiB" in screen and "top-test" in screen
         assert wait_for(lambda: [s for _, s in stack.rows("top-test")] == ["success"]*4)
         outcomes = Snapshot.from_dict(c.overview()).window(15).totals()
         assert (outcomes.success, outcomes.failure, outcomes.cancelled) == (4, 0, 0)

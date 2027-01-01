@@ -115,7 +115,7 @@ def test_overview_correlates_batch_and_multidevice_lease_and_preserves_external(
     assert len(lease.allocations) == 2 and lease.command == ("echo", "a", "b")
     assert external.recipe is None and external.run_id is None
     assert result.queues[0].runs == 1 and result.queues[0].pending == 1
-    assert result.devices[0].budgets[0].unit == "MB"
+    assert result.devices[0].budgets[0].unit == "MiB"
     # Cached old lease must not claim a new attempt with the same task ID.
     retry = Snapshot.from_dict(overview.build(conn, data, lease_ids={123: "new-lease"}))
     assert next(r for r in retry.reservations if r.id == "lease-1").run_id is None
