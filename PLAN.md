@@ -749,8 +749,9 @@ current rows for that batch:
 after one the daemon's ledger is empty while our children still occupy
 hardware, and the next launch would collide. Since `backlogd` delegates every
 task lease to its child, it holds nothing it could `check()`. So at startup
-it acquires one **sentinel** reservation, `Reservation("backlogd", DeviceConstraint("cpu"))`
-with no RAM or compute, and keeps that one open for its lifetime. The shell
+it acquires one **sentinel** reservation, `Reservation("backlogd")` with no
+constraints (reserved's *marker* reservation, which claims no devices), and
+keeps that one open for its lifetime. The shell
 calls `check()` on it at every wakeup. `ReservationExpiredError` becomes the
 event `SentinelExpired`, which is fatal: go to 7.7 with exit code 1. The sentinel is the only `check()` call in the
 program; task leases are never checked, since the child's exit releases them
@@ -1314,10 +1315,12 @@ relevant milestone.
    the type. If you later want `task create --priority`, the column is
    already there and only the CLI changes. Leaving it out of v1.
 2. **The sentinel reservation** (7.6) assumes `reserved` accepts a
-   constraint with no RAM or compute. **Confirmed** against reserved 0.1.0:
-   `Reservation("backlogd", DeviceConstraint("cpu"))` is granted as a
-   zero-size allocation and `check()` works on it. The fallback (keeping a
-   copy of each task lease) is no longer needed.
+   reservation that claims nothing. **Confirmed** against reserved 0.1.0:
+   `Reservation("backlogd")` with no constraints is granted as a marker
+   reservation and `check()` works on it. (Earlier reserved accepted a
+   zero-size `DeviceConstraint("cpu")`; the open-vocabulary schema rejects
+   metadata-only constraints, so the marker form is the one to use.) The
+   fallback (keeping a copy of each task lease) is no longer needed.
 3. **Log retention.** `task clear` deletes logs (8.2). If logs should
    outlive their rows, drop that rule and add a `backlog logs prune` later.
 4. **Context replace (`-X`).** parallel's `-X` repeats an argument that

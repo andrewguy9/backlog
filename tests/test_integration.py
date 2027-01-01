@@ -33,9 +33,9 @@ def wait_for(pred, timeout=10.0, every=0.05):
 class Stack:
     """One reserved and one backlogd in a temp dir, with a short relative socket."""
 
-    def __init__(self, root, ram_mb=256):
+    def __init__(self, root, ram=256):
         self.root = root
-        (root / "cpu.json").write_text(json.dumps({"devices": [{"name": "cpu", "type": "cpu", "ram_mb": ram_mb, "compute_units": 4}]}))
+        (root / "cpu.json").write_text(json.dumps({"devices": [{"name": "cpu", "type": "cpu", "ram": ram, "threads": 4}]}))
         self.env = dict(os.environ, BACKLOG_HOME=str(root / "home"), BACKLOG_SOCKET="./b.sock", RESERVED_SOCKET="./r.sock")
         self.rsv = None
         self.bld = None

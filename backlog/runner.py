@@ -95,7 +95,12 @@ def _spawn_failed(log: IO[bytes], provisional: str, code: int, note: str) -> Spa
 
 
 def sentinel(socket_path: str | None = None):
-    """One zero-size reservation held for the daemon's lifetime (PLAN 7.6)."""
+    """One marker reservation held for the daemon's lifetime (PLAN 7.6).
+
+    No constraints: reserved's marker reservation claims no devices, so it
+    never competes with jobs and does not depend on any device being
+    configured. The lease still reports a daemon restart via ``check()``.
+    """
     from reserved import sdk
 
-    return sdk.Reservation("backlogd", sdk.DeviceConstraint("cpu"), socket_path=socket_path)
+    return sdk.Reservation("backlogd", socket_path=socket_path)
