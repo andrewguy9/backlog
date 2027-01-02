@@ -82,6 +82,10 @@ one visible row and scrolls with keyboard selection. Additional height is
 shared among the three tables; device budgets stay together above them.
 Each progress group keeps its own selection. A pending task that leaves the
 queue clears its selection without selecting the replacement row.
+Only the focused table uses a yellow current row with a `>` cursor; remembered
+selections in inactive tables are dim with `.` markers. A filled heading makes
+focus visible even in an empty table. Monochrome terminals use bold reverse
+video for focus. Tab does not change the selected reservation's budget bars.
 
 ## 3. Make rendering reproducible before connecting real data
 

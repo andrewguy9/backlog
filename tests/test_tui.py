@@ -130,6 +130,38 @@ class TuiTests(unittest.TestCase):
         self.assertEqual((state.focus, state.selected_recipe), ("queues", "upscale_1080"))
         self.assertTrue(update(state, "q", self.snapshot).quit)
 
+    def test_tab_has_one_current_row_and_preserves_inactive_selections(self):
+        titles = {"reservations": "ACTIVE RESERVATIONS", "queues": "PROGRESS", "upcoming": "UP NEXT"}
+        for group in ("recipes", "submissions"):
+            for size in (SMALL, (160, 40)):
+                initial = UiState(selected_reservation="rsv-a1", selected_recipe="upscale_1080",
+                                  selected_submission="a12f0001-upscale", selected_task="3a0c6e21", progress_group=group)
+                state = initial
+                budgets = render(self.snapshot, state, size).cells[7:7+len(self.snapshot.devices)]
+                for _ in range(3):
+                    with self.subTest(group=group, size=size, focus=state.focus):
+                        frame = render(self.snapshot, state, size)
+                        headings = [row for row in frame.cells if any(c.style == Style.FOCUSED_HEADER for c in row)]
+                        self.assertEqual(len(headings), 1)
+                        self.assertIn(titles[state.focus], "".join(c.char for c in headings[0]))
+                        cursors = [row for row in frame.cells if "".join(c.char for c in row).startswith("> ")]
+                        self.assertEqual(len(cursors), 1)
+                        self.assertTrue(all(c.style == Style.ROW for c in cursors[0]))
+                        remembered = [row for row in frame.cells if "".join(c.char for c in row).startswith(". ")]
+                        self.assertEqual(len(remembered), 2)
+                        self.assertTrue(all(c.style == Style.DIM for row in remembered for c in row))
+                        self.assertEqual(frame.cells[7:7+len(self.snapshot.devices)], budgets)
+                    state = update(state, "TAB", self.snapshot)
+                self.assertEqual(state, initial)
+
+    def test_empty_focused_table_still_has_a_visible_heading(self):
+        empty = replace(self.snapshot, queues=(), submissions=(), submission_count=0, upcoming=(), reservations=())
+        for focus in ("queues", "upcoming", "reservations"):
+            with self.subTest(focus=focus):
+                frame = render(empty, UiState(focus=focus), SMALL)
+                self.assertEqual(sum(any(c.style == Style.FOCUSED_HEADER for c in row) for row in frame.cells), 1)
+                self.assertNotIn(Style.ROW, {c.style for row in frame.cells for c in row})
+
     def test_progress_and_up_next_fit_minimum_screen_in_both_groupings(self):
         for group in ("recipes", "submissions"):
             with self.subTest(group=group):
@@ -319,8 +351,8 @@ class TuiTests(unittest.TestCase):
         import termios
         import time
 
-        for ending in ("q", "SIGTERM"):
-            with self.subTest(ending=ending):
+        for terminal, ending in (("xterm-256color", "q"), ("xterm-256color", "SIGTERM"), ("vt100", "q")):
+            with self.subTest(terminal=terminal, ending=ending):
                 master, slave = pty.openpty()
                 baseline = termios.tcgetattr(slave)
                 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", SMALL[1], SMALL[0], 0, 0))
@@ -328,7 +360,7 @@ class TuiTests(unittest.TestCase):
                     [sys.executable, "-m", "backlog", "top", "--mock", str(FIXTURES/"overview.json"),
                      "--select", "rsv-a1", "--interval", "0.05"],
                     cwd=Path(__file__).resolve().parents[1], stdin=slave, stdout=slave, stderr=slave,
-                    env={**os.environ, "TERM": "xterm-256color"}, close_fds=True,
+                    env={**os.environ, "TERM": terminal}, close_fds=True,
                 )
                 def until(marker):
                     captured = bytearray()
@@ -344,6 +376,9 @@ class TuiTests(unittest.TestCase):
                     self.assertIn(marker, captured, repr(bytes(captured[-1000:])))
                 try:
                     until(b"143 queued")
+                    for heading in (b"PROGRESS [focus]", b"UP NEXT [focus]", b"ACTIVE RESERVATIONS [focus]"):
+                        os.write(master, b"\t")
+                        until(heading)
                     os.write(master, b"w")
                     until(b"60m:")
                     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 100, 0, 0))

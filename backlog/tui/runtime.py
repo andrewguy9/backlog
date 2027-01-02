@@ -164,6 +164,7 @@ def interactive(source: Source, state: UiState, interval: float = 1.0, *, initia
             pass
         attrs = {style: curses.A_NORMAL for style in Style}
         attrs[Style.DIM], attrs[Style.HEADER] = curses.A_DIM, curses.A_BOLD
+        attrs[Style.ROW] = attrs[Style.FOCUSED_HEADER] = curses.A_REVERSE | curses.A_BOLD
         if curses.has_colors():
             curses.start_color()
             try:
@@ -177,11 +178,12 @@ def interactive(source: Source, state: UiState, interval: float = 1.0, *, initia
                 Style.SELECTED: (curses.COLOR_BLACK, curses.COLOR_YELLOW),
                 Style.FREE: (curses.COLOR_BLACK, curses.COLOR_BLACK),
                 Style.ROW: (curses.COLOR_BLACK, curses.COLOR_YELLOW),
+                Style.FOCUSED_HEADER: (curses.COLOR_BLACK, curses.COLOR_CYAN),
             }
             for index, (style, (fg, bg)) in enumerate(pairs.items(), 1):
                 try:
                     curses.init_pair(index, fg, bg)
-                    attrs[style] = curses.color_pair(index)
+                    attrs[style] = curses.color_pair(index) | (curses.A_BOLD if style in (Style.ROW, Style.FOCUSED_HEADER) else curses.A_NORMAL)
                 except curses.error:
                     pass
         keys = {curses.KEY_UP: "UP", curses.KEY_DOWN: "DOWN", curses.KEY_HOME: "HOME", curses.KEY_ENTER: "ENTER",

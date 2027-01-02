@@ -15,6 +15,7 @@ class Style(StrEnum):
     TEXT = "text"
     DIM = "dim"
     HEADER = "header"
+    FOCUSED_HEADER = "focused-header"
     RESERVED = "reserved"
     SELECTED = "selected"
     FREE = "free"
@@ -57,8 +58,9 @@ class Frame:
         palette = {
             Style.TEXT: ("#e5eaf3", "#14171e"), Style.DIM: ("#a7b2c5", "#14171e"),
             Style.HEADER: ("#69a7f0", "#14171e"), Style.RESERVED: ("#347ed5", "#347ed5"),
+            Style.FOCUSED_HEADER: ("#14171e", "#69a7f0"),
             Style.SELECTED: ("#30240d", "#e8b554"), Style.FREE: ("#080a0e", "#080a0e"),
-            Style.ROW: ("#e5eaf3", "#3c3220"),
+            Style.ROW: ("#30240d", "#e8b554"),
         }
         cw, ch, pad = 9, 20, 12
         parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{self.width*cw+2*pad}" '
@@ -279,8 +281,11 @@ def bar_cells(parts: list[tuple[str | None, float]], capacity: float, width: int
     return result
 
 
-def _table(canvas, y, title, headers, rows, selected, space, widths):
-    canvas.put(y, 0, title, Style.HEADER)
+def _table(canvas, y, title, headers, rows, selected, space, widths, *, focused=False):
+    title_style = Style.FOCUSED_HEADER if focused else Style.HEADER
+    if focused:
+        canvas.put(y, 0, " "*canvas.width, title_style)
+    canvas.put(y, 0, title, title_style)
     positions = []
     x = 0
     for width, header in zip(widths, headers):
@@ -290,13 +295,16 @@ def _table(canvas, y, title, headers, rows, selected, space, widths):
     chosen = next((i for i, (identity, _) in enumerate(rows) if identity == selected), 0)
     start = max(0, min(max(0, len(rows)-space), chosen-space//2))
     for offset, (identity, values) in enumerate(rows[start:start+space]):
-        style = Style.ROW if identity == selected else Style.TEXT
-        values = (("> " if identity == selected else "  ")+str(values[0]), *values[1:])
+        is_selected = identity == selected
+        style = Style.ROW if is_selected and focused else Style.DIM if is_selected else Style.TEXT
+        marker = "> " if is_selected and focused else ". " if is_selected else "  "
+        values = (marker+str(values[0]), *values[1:])
         canvas.put(y+2+offset, 0, " "*canvas.width, style)
         for x, width, value in zip(positions, widths, values):
             canvas.put(y+2+offset, x, value, style, width)
     if len(rows) > space:
-        canvas.put(y, max(0, canvas.width-18), f"{start+1}-{min(len(rows),start+space)}/{len(rows)}", Style.DIM)
+        canvas.put(y, max(0, canvas.width-18), f"{start+1}-{min(len(rows),start+space)}/{len(rows)}",
+                   title_style if focused else Style.DIM)
 
 
 def render(snapshot: Snapshot | None, state: UiState, size: tuple[int, int], *,
@@ -380,7 +388,7 @@ def render(snapshot: Snapshot | None, state: UiState, size: tuple[int, int], *,
             qr.append((q.recipe, (q.recipe, inputs_text(q.inputs, q.truncated, widths[1]),
                                   progress_text(q.progress, widths[2]), q.runs, q.pending, *values)))
         _table(c, y, title, ("Recipe", "Running inputs", "Done / Total", "Runs", "Queued", "Success %", "Fail %", "Tasks/Min"),
-               qr, state.selected_recipe, queue_space, widths)
+               qr, state.selected_recipe, queue_space, widths, focused=state.focus == "queues")
     else:
         widths = column_widths(width, [10, 12, 3, 22, 4, 6, 6, 9], [(3, 42), (2, 40), (1, 24), (2, None)])
         qr = [(s.id, (s.id[:8], s.recipe, inputs_text(s.inputs, s.truncated, widths[2]), progress_text(s.progress, widths[3]),
@@ -389,7 +397,7 @@ def render(snapshot: Snapshot | None, state: UiState, size: tuple[int, int], *,
         if snapshot.submission_count is not None and snapshot.submission_count > len(qr):
             title = f"PROGRESS{' [focus]' if state.focus == 'queues' else ''} | submissions | first {len(qr)}/{snapshot.submission_count} | g group"
         _table(c, y, title, ("Submission", "Recipe", "Inputs", "Done / Total", "Runs", "Queued", "Failed", "Cancelled"),
-               qr, state.selected_submission, queue_space, widths)
+               qr, state.selected_submission, queue_space, widths, focused=state.focus == "queues")
         if not qr:
             c.put(y+2, 0, "Submission progress unavailable; restart backlogd" if snapshot.submissions is None else "No submissions", Style.DIM)
     y += queue_space+3
@@ -399,7 +407,7 @@ def render(snapshot: Snapshot | None, state: UiState, size: tuple[int, int], *,
     if snapshot.upcoming is not None and pending > len(next_rows):
         next_title += f" | first {len(next_rows)}/{pending}"
     _table(c, y, next_title, ("#", "Recipe", "Input", "Pri", "Wait", "Submission"),
-           next_rows, state.selected_task, upcoming_space, [5, 20, width-53, 4, 9, 10])
+           next_rows, state.selected_task, upcoming_space, [5, 20, width-53, 4, 9, 10], focused=state.focus == "upcoming")
     if not next_rows:
         c.put(y+2, 0, "Queue preview unavailable; restart backlogd" if snapshot.upcoming is None else "No pending tasks", Style.DIM)
     y += upcoming_space+3
@@ -407,7 +415,7 @@ def render(snapshot: Snapshot | None, state: UiState, size: tuple[int, int], *,
     rr = [(r.id, (r.id, inputs_text(safe_text(r.work), False, work_width), age(r.held_since, now)))
           for r in reservation_rows(snapshot, state)]
     _table(c, y, "ACTIVE RESERVATIONS"+(" [focus]" if state.focus == "reservations" else "")+" | select to highlight budgets", ("Reservation", "Work", "Elapsed"),
-           rr, state.selected_reservation, reservation_space, [20, work_width, 10])
+           rr, state.selected_reservation, reservation_space, [20, work_width, 10], focused=state.focus == "reservations")
     focus = {"reservations": "R", "queues": "P", "upcoming": "N"}[state.focus]
     c.put(height-1, 0, f"[{focus}] Tab focus | arrows | g group | s sort | w window | Enter details | q quit", Style.DIM)
     if state.details or state.help:
