@@ -143,7 +143,12 @@ def build(conn, resource_data: dict, *, scheduler="running", commands=None, leas
         head = batch[0]
         run = (head["pid"], head["log"])
         matched.add(run)
-        return dict(lease, work=head["type"], recipe=head["type"], run_id=head["log"],
+        previews = [(t["args"], False) for t in batch[:db.INPUT_PREVIEW] if t["args"] != "[]"]
+        inputs, truncated = inputs_preview(previews)
+        work = head["type"]
+        if inputs:
+            work += ": "+inputs+("..." if truncated or len(batch)>db.INPUT_PREVIEW else "")
+        return dict(lease, work=work, recipe=head["type"], run_id=head["log"],
                     task_ids=[t["id"] for t in batch], pid=head["pid"],
                     command=list((commands or {}).get(head["pid"], [])))
 

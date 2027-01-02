@@ -113,7 +113,9 @@ def test_overview_correlates_batch_and_multidevice_lease_and_preserves_external(
     lease, external = result.reservations
     assert lease.task_ids == (a.id, b.id) and lease.pid == 123
     assert len(lease.allocations) == 2 and lease.command == ("echo", "a", "b")
+    assert lease.work == "t: a, b" and lease.recipe == "t"
     assert external.recipe is None and external.run_id is None
+    assert external.work == "outside"
     assert result.queues[0].runs == 1 and result.queues[0].pending == 1
     assert result.devices[0].budgets[0].unit == "MiB"
     # Cached old lease must not claim a new attempt with the same task ID.
@@ -125,6 +127,34 @@ def test_overview_correlates_batch_and_multidevice_lease_and_preserves_external(
 
 def current(conn):
     return Snapshot.from_dict(overview.build(conn, {"devices": [], "reservations": [], "resources_at": None}))
+
+
+def test_active_reservations_identify_each_batches_inputs(conn):
+    t = make_type("csp", max_args=2)
+    db.put_type(conn, t, False)
+    db.create_submission(conn, t, "/", [["episode01.json"], ["episode 02.json"], ["episode03.json"]])
+    a, b, c = db.tasks(conn, ByType("csp"))
+    db.try_claim(conn, [a, b], 101, "/run1")
+    db.try_claim(conn, [c], 102, "/run2")
+    result = current(conn)  # also covers runs awaiting their first reserved sample
+    runs = {r.pid: r for r in result.reservations}
+    assert runs[101].work == "csp: episode01.json, 'episode 02.json'"
+    assert runs[102].work == "csp: episode03.json"
+    assert runs[101].task_ids == (a.id, b.id) and runs[102].task_ids == (c.id,)
+
+
+def test_active_work_previews_are_bounded_and_handle_no_inputs(conn):
+    t = make_type("csp")
+    db.put_type(conn, t, False)
+    db.create_submission(conn, t, "/", [["x"*6000], [], *[[f"episode{i}.json"] for i in range(db.INPUT_PREVIEW+1)]])
+    large, empty, *batch = db.tasks(conn, ByType("csp"))
+    db.try_claim(conn, [large], 101, "/large")
+    db.try_claim(conn, [empty], 102, "/empty")
+    db.try_claim(conn, batch, 103, "/batch")
+    runs = {r.pid: r for r in current(conn).reservations}
+    assert runs[101].work == "csp: "+"x"*512+"..."
+    assert runs[102].work == "csp"
+    assert runs[103].work.endswith("...") and f"episode{db.INPUT_PREVIEW}.json" not in runs[103].work
 
 
 def test_up_next_matches_scheduler_priority_fifo_and_progress_groups(conn):

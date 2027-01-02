@@ -42,6 +42,20 @@ class TuiTests(unittest.TestCase):
         after = render(replace(self.snapshot, reservations=tuple(reversed(self.snapshot.reservations))), state, (100, 32))
         self.assertEqual(before.cells[7:11], after.cells[7:11])
 
+    def test_active_work_distinguishes_same_recipe_runs_and_marks_clipping(self):
+        base = self.snapshot.reservations[1]
+        reservations = tuple(replace(base, id=f"lease-{i}", work=f"csp: captions/episode{i:02}.json") for i in range(4))
+        frame = render(replace(self.snapshot, reservations=reservations), UiState(), (100, 40))
+        active = frame.text().split("ACTIVE RESERVATIONS", 1)[1]
+        for i in range(4):
+            self.assertIn(f"csp: captions/episode{i:02}.json", active)
+        long = replace(base, work="csp: "+"episode-"*40+".json")
+        frame = render(replace(self.snapshot, reservations=(long,)), UiState(), SMALL)
+        active = frame.text().split("ACTIVE RESERVATIONS", 1)[1]
+        self.assertIn("csp: episode-", active)
+        self.assertIn("...", active)
+        self.assertIn("4m 00s", active)
+
     def test_completion_metrics_use_total_completions_and_coverage(self):
         o = Outcomes("x", 2, 1, 20)
         self.assertEqual(metrics(o, Window(15, 900, (o,))), ("66.7%", "33.3%", "0.20"))

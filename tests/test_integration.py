@@ -137,6 +137,7 @@ def test_live_top_matches_real_batch_allocations_and_keeps_completed_stats(stack
         assert wait_for(allocated_batch)
         snapshot = Snapshot.from_dict(c.overview())
         lease = next(r for r in snapshot.reservations if r.recipe == "top-test")
+        assert lease.work == "top-test: one, two"
         assert len(snapshot.devices) == 1 and lease.amount("cpu", "ram") == 256
         assert snapshot.queues[0].runs == 1 and snapshot.queues[0].pending == 2
         assert snapshot.queues[0].progress.total == 4
@@ -146,6 +147,7 @@ def test_live_top_matches_real_batch_allocations_and_keeps_completed_stats(stack
         screen = stack.ok("top", "--format", "text", "--select", lease.id)
         assert "1 backlog runs / 2 tasks | 2 queued" in screen
         assert "256/256MiB" in screen and "top-test" in screen
+        assert "top-test: one, two" in screen.split("ACTIVE RESERVATIONS", 1)[1]
         assert wait_for(lambda: [s for _, s in stack.rows("top-test")] == ["success"]*4)
         outcomes = Snapshot.from_dict(c.overview()).window(15).totals()
         assert (outcomes.success, outcomes.failure, outcomes.cancelled) == (4, 0, 0)

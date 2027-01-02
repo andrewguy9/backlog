@@ -403,9 +403,11 @@ def render(snapshot: Snapshot | None, state: UiState, size: tuple[int, int], *,
     if not next_rows:
         c.put(y+2, 0, "Queue preview unavailable; restart backlogd" if snapshot.upcoming is None else "No pending tasks", Style.DIM)
     y += upcoming_space+3
-    rr = [(r.id, (r.id, r.work, age(r.held_since, now))) for r in reservation_rows(snapshot, state)]
+    work_width = width-33
+    rr = [(r.id, (r.id, inputs_text(safe_text(r.work), False, work_width), age(r.held_since, now)))
+          for r in reservation_rows(snapshot, state)]
     _table(c, y, "ACTIVE RESERVATIONS"+(" [focus]" if state.focus == "reservations" else "")+" | select to highlight budgets", ("Reservation", "Work", "Elapsed"),
-           rr, state.selected_reservation, reservation_space, [20, width-33, 10])
+           rr, state.selected_reservation, reservation_space, [20, work_width, 10])
     focus = {"reservations": "R", "queues": "P", "upcoming": "N"}[state.focus]
     c.put(height-1, 0, f"[{focus}] Tab focus | arrows | g group | s sort | w window | Enter details | q quit", Style.DIM)
     if state.details or state.help:

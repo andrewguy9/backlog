@@ -58,6 +58,9 @@ the whole preview. The bar widens with the terminal.
 Tab cycles progress, up next and active reservations; arrows select and
 Enter opens details. Larger terminals show more rows; all three tables fit
 at 80×24 with four devices.
+Active reservations identify their running work as `recipe: task inputs`,
+including the inputs of every task in a batch, up to the preview limit.
+Long labels end in `...`; Enter shows the preview and full command.
 
 Progress counts retained task rows: successful, failed and cancelled tasks
 are done. Resubmitting reopens a task, and clearing removes it from the

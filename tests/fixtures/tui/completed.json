@@ -13,13 +13,13 @@
   ],
   "reservations": [
     {
-      "id":"rsv-a2","work":"upscale_1080","recipe":"upscale_1080","run_id":"run-a2",
+      "id":"rsv-a2","work":"upscale_1080: bhd2/BHD002-8.mp4","recipe":"upscale_1080","run_id":"run-a2",
       "task_ids":["3a0c6e21"],"pid":48113,"held_since":"2026-12-23T20:00:06Z",
       "command":["./upscale.sh","1080","bhd2/BHD002-8.mp4","bhd2/BHD002-8_1080.mp4"],
       "allocations":[{"device_id":"gpu0","resources":{"ram":47104,"sms":84}},{"device_id":"gpu1","resources":{"ram":47104,"sms":84}}]
     },
     {
-      "id":"rsv-b2","work":"csp_qwen (2 tasks)","recipe":"csp_qwen","run_id":"run-b2",
+      "id":"rsv-b2","work":"csp_qwen: captions/ep02.json, captions/ep03.json","recipe":"csp_qwen","run_id":"run-b2",
       "task_ids":["7c0d41aa","6c4bdb21"],"pid":48233,"held_since":"2026-12-23T19:56:00Z",
       "command":["csp","--actors","cast.json","ep03.json"],
       "allocations":[{"device_id":"gpu2","resources":{"ram":10240,"sms":50}}]
