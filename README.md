@@ -383,16 +383,26 @@ and parallel conventions: a command that cannot be executed records exit
 126, one that cannot be found records 127, and a process killed by a signal
 is shown as `signal=TERM` rather than an exit code.
 
-`task create` and `task watch` exit like parallel: 0 when every task
+`task create` without `-f` and `task watch` exit like parallel: 0 when every task
 succeeded, otherwise the number of failed tasks, capped at 253, with 254
 meaning more than that.
 
 `backlogd` captures each run's stdout and stderr to a log file under the
-backlog data directory, named by the task and the process id, so a task that
-is retried gets a fresh file per run. The first line of every log is the
+backlog data directory, named by the task and a fresh run id, so a task that
+is retried gets a fresh file per run, including failed launches. The first line of every log is the
 exact command line that was run, as `parallel -t` would print it, so a
 failure can be reproduced by hand. `backlog task logs <id>` prints the latest
 run's log and `--all` prints every run. Tasks in a batch share one log file.
+The child writes directly to the file; the daemon closes its copy of the
+log descriptor after spawning. Python output defaults to unbuffered unless
+`PYTHONUNBUFFERED` is explicitly set.
+
+`backlog task logs -f <id>...` follows output from one or several tasks;
+`backlog task logs -f -s <submission>` follows a submission, including tasks
+still waiting to start. Ctrl-C detaches and prints how to reattach or cancel.
+Following continues until Ctrl-C even after the jobs finish, like `tail -f`.
+The CLI reads files locally, so it must run on the same host with permission
+to read the logs. Database queries and log-path discovery use the daemon socket.
 
 ## Installation
 
@@ -452,7 +462,7 @@ it will be run.
 ### `backlog task create`
 
 ```
-backlog task create [--async] [--dry-run] [--null] [-a <file>] [--colsep=<regex>] <type> [--] [<args...>]
+backlog task create [--async | -f] [--dry-run] [--null] [-a <file>] [--colsep=<regex>] <type> [--] [<args...>]
 ```
 
 | Option / argument  | Meaning |
@@ -461,12 +471,13 @@ backlog task create [--async] [--dry-run] [--null] [-a <file>] [--colsep=<regex>
 | `<args...>`        | Task arguments. Chunked into tasks by the type's arity. If omitted, arguments are read from stdin or `-a`, one per line. |
 | `--`               | Ends option parsing, so arguments that start with `-` can follow. |
 | `--async`          | Print the submission id and return immediately instead of watching. |
+| `-f`, `--follow`   | Print the submission id and follow its local logs until Ctrl-C. Can follow several tasks, including queued ones. |
 | `--dry-run`        | Print the tasks and the command lines they would produce. Write nothing. |
 | `--null`           | Read input as NUL-separated arguments, like parallel's `--null`. For `find -print0`. |
 | `-a <file>`        | Read arguments from `<file>` instead of stdin, like parallel's `-a`. |
 | `--colsep=<regex>` | Each input line is one task; split it into arguments by `<regex>`, like parallel's `--colsep`. The column count must equal the arity. |
 
-Without `--async`, `task create` watches the submission (see
+Without `--async` or `-f`, `task create` prints the submission id and watches it (see
 [`task watch`](#backlog-task-watch)) and exits with the number of failed
 tasks. The submitter's current directory is recorded with every task.
 
@@ -543,11 +554,19 @@ next pass. See [Cancellation](#cancellation).
 ### `backlog task logs`
 
 ```
-backlog task logs [--all] <id>
+backlog task logs [--all] [-f] (<id>... | --submission=<id>)
 ```
 
 Prints the task's latest log: the command line that ran, then its stdout and
-stderr. `--all` prints every run's log, oldest first.
+stderr. `--all` prints every run's log, oldest first. Multiple ids and
+`-s <submission>` select several tasks; shared batch logs are read once.
+
+`-f` (or `--follow`) replays existing output and follows new writes until
+Ctrl-C, including after completion. Filename headers identify each source
+when following multiple files. Pending tasks are attached as they start;
+pending retries wait for a new run rather than following the previous log.
+Each attached task stays with that run; rerun the command to attach to a
+later attempt. Ctrl-C stops the viewer and leaves jobs and capture running.
 
 ### `backlog submission list`
 
@@ -677,7 +696,7 @@ for task in db.tasks(state=in_progress):
     task.state = failure
     task.exit_code = None
 
-running = []                                     # (batch_tasks, child, log)
+running = []                                     # (batch_tasks, child, log_path)
 
 loop forever:
     sentinel.check()                             # raises if reserved restarted -> kill children, exit 1
@@ -688,7 +707,7 @@ loop forever:
             killpg(child.pid, SIGTERM)
 
     # reap finished children
-    for tasks, child, log in running:
+    for tasks, child, path in running:
         if child.poll() is not None:
             for t in tasks:
                 t.exit_code = child.returncode   # negative means signal
@@ -696,7 +715,6 @@ loop forever:
                 elif any cancel in tasks:     t.state = pending   # batch-mate was cancelled
                 elif child.returncode == 0:   t.state = success
                 else:                         t.state = failure
-            log.close()
             running.remove(...)                  # child's exit released the lease
 
     # strict priority: only ever consider the head of the queue
@@ -714,16 +732,18 @@ loop forever:
     try:
         with Reservation("backlog:" + head.id, *parse(type.requirements)) as r:
             argv = render(type.script, batch)    # {} -> all args, {1} -> head args, modifiers applied
-            env  = venv_env(type.venv) if type.venv else os.environ
-            log  = open(log_path(head.id, provisional), "w")
+            env  = venv_env(type.venv) if type.venv else dict(os.environ)
+            env.setdefault("PYTHONUNBUFFERED", "1")
+            path = log_path(head.id, uuid4().hex)
+            log  = open(path, "x")
             log.write(shell_quote(argv) + "\n")  # like parallel -t
             if trace: stderr.write(shell_quote(argv) + "\n")
             try:
-                child = r.popen(argv, cwd=head.cwd, env=env, stdout=log, stderr=log,
+                child = r.popen(argv, cwd=head.cwd, env=env, stdin=DEVNULL, stdout=log, stderr=log,
                                 process_group=0, preexec_fn=set_pdeathsig_if_linux)
             except FileNotFoundError:  mark(batch, failure, exit_code=127); continue
             except PermissionError:    mark(batch, failure, exit_code=126); continue
-            rename(log, log_path(head.id, child.pid))
+            finally:                  log.close()  # child keeps its inherited descriptors
         # leaving the with closes our lease copy; the child holds the other
     except DaemonNotRunningError:
         for _, child, _ in running: killpg(child.pid, SIGKILL)
@@ -732,9 +752,9 @@ loop forever:
         sleep(poll_interval)                     # head does not fit yet; wait
         continue
 
-    if not db.claim(batch, pid=child.pid, log=log.name):   # rows changed under us
+    if not db.claim(batch, pid=child.pid, log=path):   # rows changed under us
         killpg(child.pid, SIGKILL); continue
-    running.append((batch, child, log))
+    running.append((batch, child, path))
 ```
 
 Timeouts and automatic retries are deliberately left out of the first version.

@@ -78,40 +78,52 @@ set, so a queue that mysteriously does nothing has an obvious explanation.
 
 ### Why we want it
 
-A task's stdout and stderr go to one log file, and `task logs` fetches that
-file once, whole. Until the task ends there is nothing to look at. When a
-model loads for two minutes and then fails on a device string, you find out
-after the two minutes, and only by polling. Running a command through the
-queue should feel no blinder than running it by hand.
+A task's stdout and stderr already go to a log file while it runs, and
+`task logs` fetches that file once, whole. Seeing new output means fetching
+it again by hand. Following the file should make a queued command's output
+as easy to watch as a command run directly in the terminal.
 
 ### An example situation
 
 The first upscale through the queue failed with exit 1. The cause (a venv the
-daemon did not have) was in the traceback, but the traceback was only
-visible after the failure, so each guess cost a full model load. With live
-output the first `ImportError` line would have appeared seconds after launch.
+daemon did not have) was in the traceback, but finding it meant retrieving
+the log by hand. Following the log would show the first `ImportError` line
+as soon as the command writes it.
 
 ### Technical feasibility
 
-Moderate, and there are two ways to do it.
+Small. Use ordinary files and Unix descriptor inheritance. The runner already
+redirects output to a file; the CLI needs to be able to follow that file.
 
-**Polling with offsets** fits the protocol as it is: one request line, one
-response line. `read_logs` grows an offset: `read_log(task_id, offset) ->
-(text, new_offset, state)`. The CLI calls it every half second with the
-offset it last saw, prints what comes back, and stops when `state` is
-terminal and the file has been read to its end. The cost is one request per
-poll per follower, each returning only new bytes. Latency is at most the poll
-interval. This is how `task watch` already works, so there is nothing new in
-the daemon beyond a seek.
+1. Before launching, generate an execution-attempt id and open its log
+   file(s) in the log directory. Retries get fresh ids and files. Tasks in a
+   batch share the same execution attempt and logs. Paths are known before
+   spawning; they do not need to contain the child's pid.
+2. Spawn the command with stdin connected to `/dev/null` and stdout and
+   stderr connected to the opened log descriptors. The existing combined
+   stdout/stderr file can stay combined. Once spawning succeeds, the parent
+   closes its copies of the log descriptors and retains the pid and run
+   metadata. The child writes directly to the files throughout its lifetime.
+3. The CLI asks the daemon for the selected task's run and log paths, then
+   opens the files itself. This first pass assumes the CLI runs on the same
+   host with permission to read those files. Database access stays with the
+   daemon; log reading is a filesystem operation.
+4. `task logs` reads the files and exits. `task logs -f` can exec `tail` with
+   `-n +1 -f` on the resolved paths, replaying existing output and following
+   new writes. `tail` accepts multiple files and prints filename headers as
+   it switches between them. A small CLI read loop that sleeps at EOF is
+   also sufficient.
 
-**Streaming** would have the daemon push chunks as the file grows. It needs a
-response that is many lines, a server loop that keeps a request open across
-`select` iterations, and a notion of a subscriber on the file. All doable,
-none of it present today.
+**Decision:** direct file capture and CLI-side following. The daemon provides
+run metadata and paths over its existing socket; output bytes travel through
+the files. Capture continues whether zero, one or several CLIs are attached.
 
-**Decision:** polling with offsets. It reuses the request/response shape, the
-daemon stays stateless between requests, and half a second of latency is
-invisible against a model load.
+For the first pass, following has ordinary `tail -f` semantics: it continues
+until Ctrl-C, including after the command exits. EOF while a job is running
+is temporary. A completion-aware CLI loop could later check task status,
+drain the remaining output and exit. A pending task can be followed by waiting
+for its run to appear before opening the files. Each follower stays with the
+resolved execution attempt; reattaching resolves the current attempt again.
 
 One more thing belongs with this idea. Most task output is Python, and Python
 block-buffers stdout when it is not a terminal, so "live" output would still
@@ -128,14 +140,14 @@ Loading SeedVR2 7B ...
 Traceback (most recent call last):
   ...
 RuntimeError: Invalid device string: 'cuda:GPU-8999ca79-2402-c426-afbf-0d64aee6aa2c'
-task 68d0c0d3: failure exit=1
+^C
 ```
 
-`-f` follows a running task and returns when it ends, printing the outcome as
-its last line, like `tail -f` that knows when to stop. On a finished task it
-prints the log and the outcome and exits, so `-f` is always safe to type.
+Ctrl-C stops following. The task and its log capture are unaffected. Run
+`task logs -f 68d0c0d3` again to replay the current run's output and follow it;
+use `task logs 68d0c0d3` for a snapshot that exits immediately.
 
-For a single task, `task create -f` submits and follows:
+`task create -f` submits and follows its tasks' logs:
 
 ```
 $ backlog task create -f upscale_1080 bhd2/BHD002-2.mp4
@@ -145,8 +157,10 @@ Loading SeedVR2 7B ...
 frame 120/4821 ...
 ```
 
-With more than one task `-f` is refused with a usage error: interleaving
-several logs is a different tool.
+For multiple tasks, follow their log files together with filename headers
+identifying each source. Pass a shared batch log only once. Execing `tail`
+works for a fixed set of known paths; a local follow loop can add files as
+pending tasks start.
 
 ## 3. The status screen
 
@@ -420,9 +434,11 @@ $ backlog task create upscale_1080 bhd2/BHD002-1.mp4
 ### Why we want it
 
 `task create` watches its submission until it ends; Ctrl-C detaches and
-prints how to reattach. Reattaching means remembering the submission id or
-watching a whole recipe, and there is no way to watch everything in flight.
-The friction is small per occurrence and constant.
+prints how to reattach. Following output (idea 2) should work the same way:
+leave the viewer, keep the job running, reopen its logs later. Reattaching
+to progress means remembering the submission id or watching a whole recipe,
+and there is no way to watch everything in flight. The friction is small
+per occurrence and constant.
 
 ### An example situation
 
@@ -433,7 +449,17 @@ stuff is going".
 
 ### Technical feasibility
 
-Trivial, on top of what `watch.py` already does.
+Small. Output attachment is the file following described in idea 2. Each CLI
+opens its own read descriptors. Detaching closes those descriptors; the
+child's output descriptors remain open and capture continues. Reattaching
+resolves the task's current run and opens its logs again. Multiple viewers
+can follow independently.
+
+Progress watchers keep their existing task-status queries. Ctrl-C exits
+either kind of viewer; `task cancel` is the explicit way to stop work.
+The daemon does not need to track attached viewers.
+
+Convenience commands build on what `watch.py` already does:
 
 - `backlog watch` with no arguments: a `ByAll` selector that watches every
   active task of the caller's uid and keeps growing as new submissions

@@ -7,6 +7,9 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
 
@@ -36,7 +39,8 @@ class Stack:
     def __init__(self, root, ram=256):
         self.root = root
         (root / "cpu.json").write_text(json.dumps({"devices": [{"name": "cpu", "type": "cpu", "ram": ram, "threads": 4}]}))
-        self.env = dict(os.environ, BACKLOG_HOME=str(root / "home"), BACKLOG_SOCKET="./b.sock", RESERVED_SOCKET="./r.sock")
+        self.env = dict(os.environ, BACKLOG_HOME=str(root / "home"), BACKLOG_SOCKET="./b.sock", RESERVED_SOCKET="./r.sock",
+                        PYTHONPATH=os.pathsep.join(filter(None, (str(Path(__file__).resolve().parents[1]), os.environ.get("PYTHONPATH")))))
         self.rsv = None
         self.bld = None
         self.start_reserved()
@@ -115,6 +119,140 @@ def stack(tmp_path):
     s = Stack(tmp_path)
     yield s
     s.stop()
+
+
+@contextmanager
+def following(stack, *args):
+    """A real CLI with separately opened output readers, so reads cannot seek its stdout."""
+    name = uuid.uuid4().hex
+    output, errors = stack.root / f"{name}.out", stack.root / f"{name}.err"
+    with output.open("w") as out, errors.open("w") as err:
+        proc = subprocess.Popen([BACKLOG, *args], cwd=stack.root, env=stack.env, stdout=out, stderr=err)
+        try:
+            yield proc, output, errors
+        finally:
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGINT)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+
+def test_follow_detach_and_reattach_preserve_running_job_and_split_utf8(stack):
+    gate = stack.root / "release"
+    code = (
+        'import os,sys,time; from pathlib import Path; '
+        'print("before-stdout"); print("before-stderr", file=sys.stderr); '
+        'deadline=time.monotonic()+10\n'
+        'while not Path("release").exists() and time.monotonic()<deadline: time.sleep(.02)\n'
+        'os.write(1, b"\\xe2"); time.sleep(.3); os.write(1, b"\\x82\\xac\\n"); '
+        'print("after-stdout"); print("after-stderr", file=sys.stderr)'
+    )
+    stack.ok("type", "create", "live", "type=cpu,ram=256", "--", sys.executable, "-c", code)
+    stack.ok("task", "create", "--async", "live", "x")
+    tid = stack.status("live").split()[0]
+    try:
+        with following(stack, "task", "logs", "-f", tid) as (proc, output, errors):
+            assert wait_for(lambda: "before-stdout\nbefore-stderr\n" in output.read_text())
+            assert stack.rows("live") == [("x", "in_progress")]
+            proc.send_signal(signal.SIGINT)
+            assert proc.wait(timeout=5) == 130
+            assert "to reattach" in errors.read_text()
+            assert stack.rows("live") == [("x", "in_progress")]
+        # A fresh follower replays the same file, then sees writes after EOF.
+        with following(stack, "task", "logs", "--follow", tid) as (proc, output, errors):
+            assert wait_for(lambda: "before-stdout\nbefore-stderr\n" in output.read_text())
+            gate.touch()
+            assert wait_for(lambda: "€\nafter-stdout\nafter-stderr\n" in output.read_text())
+            assert wait_for(lambda: stack.rows("live") == [("x", "success")])
+            assert proc.poll() is None  # ordinary tail -f semantics after completion
+            proc.send_signal(signal.SIGINT)
+            assert proc.wait(timeout=5) == 130
+            assert "\ufffd" not in output.read_text()
+        assert "after-stdout\nafter-stderr" in stack.ok("task", "logs", tid)
+    finally:
+        gate.touch()
+
+
+def test_create_follow_discovers_queued_runs_and_reads_shared_batch_once(stack):
+    code = ('import sys,time; print("begin:"+",".join(sys.argv[1:])); '
+            'time.sleep(.7); print("done:"+",".join(sys.argv[1:]))')
+    stack.ok("type", "create", "multi", "-n", "2", "type=cpu,ram=256", "--",
+             sys.executable, "-c", code, "{}")
+    with following(stack, "task", "create", "-f", "multi", "one", "two", "three") as (proc, output, errors):
+        assert wait_for(lambda: "done:three\n" in output.read_text())
+        text = output.read_text()
+        assert text.startswith("submission ") and ", 3 tasks\n" in text
+        assert text.count("begin:one,two\n") == 1
+        assert text.count("done:one,two\n") == 1
+        assert text.count("==>") == 2  # two runs, three tasks
+        assert wait_for(lambda: all(state == "success" for _, state in stack.rows("multi")))
+        proc.send_signal(signal.SIGINT)
+        assert proc.wait(timeout=5) == 130
+        assert "backlog task logs -f -s " in errors.read_text()
+    sid = stack.ok("submission", "list", "multi").split()[0]
+    with following(stack, "task", "logs", "-f", "-s", sid) as (proc, output, _):
+        assert wait_for(lambda: "done:three\n" in output.read_text())
+        assert output.read_text().count("begin:one,two\n") == 1
+
+
+def test_repeated_spawn_failures_preserve_logs(stack):
+    stack.ok("type", "create", "missing", "type=cpu,ram=1", "--", "/no/such/backlog-command")
+    assert stack.cli("task", "create", "missing", "x").returncode == 1
+    tid = stack.status("missing").split()[0]
+    first = stack.db("SELECT log FROM tasks")[0][0]
+    stack.ok("task", "resubmit", tid)
+    assert wait_for(lambda: stack.rows("missing") == [("x", "failure")])
+    second = stack.db("SELECT log FROM tasks")[0][0]
+    assert first != second and Path(first).exists() and Path(second).exists()
+    assert stack.ok("task", "logs", "--all", tid).count("backlogd: command not found:") == 2
+
+
+@pytest.mark.parametrize("unbuffered", [None, "0"])
+def test_runner_closes_parent_log_descriptors_and_preserves_explicit_environment(stack, unbuffered, monkeypatch):
+    from backlog import db, paths, runner
+    from backlog.model import ByType
+    from tests.conftest import make_type
+
+    monkeypatch.chdir(stack.root)  # keep the Unix socket path below the platform limit
+    path = str(stack.root / "direct" / "backlog.db")
+    paths.ensure_dirs(path)
+    conn = db.open_db(path)  # a separate queue, not served by the running daemon
+    code = ('import os,sys,time; time.sleep(.3); '
+            'print("unbuffered="+os.environ["PYTHONUNBUFFERED"]); '
+            'print("stdin="+repr(sys.stdin.read())); print("stderr", file=sys.stderr)')
+    recipe = make_type(script=[sys.executable, "-c", code], requirements="type=cpu,ram=1")
+    db.put_type(conn, recipe, False)
+    db.create_submission(conn, recipe, str(stack.root), [["x"]])
+    (task,) = db.tasks(conn, ByType("t"))
+    env = dict(stack.env)
+    env.pop("PYTHONUNBUFFERED", None)
+    if unbuffered is not None:
+        env["PYTHONUNBUFFERED"] = unbuffered
+    spawned = None
+    try:
+        spawned = runner.launch(recipe, [task], path, "r.sock", environ=env)
+        assert isinstance(spawned, runner.Spawned)
+        stat = os.stat(spawned.log_path)
+        for fd in os.listdir("/dev/fd"):
+            try:
+                opened = os.fstat(int(fd))
+            except OSError:
+                continue
+            assert (opened.st_dev, opened.st_ino) != (stat.st_dev, stat.st_ino)
+        assert spawned.child.wait(timeout=5) == 0
+        text = Path(spawned.log_path).read_text()
+        assert "unbuffered=" + (unbuffered or "1") in text
+        assert "stdin=''" in text and "stderr\n" in text
+        assert stat.st_mode & 0o777 == 0o600
+        assert len(Path(spawned.log_path).stem.split(".")[-1]) == 32
+    finally:
+        if spawned and isinstance(spawned, runner.Spawned) and spawned.child.poll() is None:
+            spawned.child.kill()
+            spawned.child.wait(timeout=5)
+        conn.close()
 
 
 # ---------------------------------------------------------------- the happy path

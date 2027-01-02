@@ -1,8 +1,8 @@
 """backlogd: the imperative shell around ``machine.update`` (PLAN section 7).
 
-The shell owns every OS resource: the database connection, child processes
-and their log files, signal handlers, the timer, and the sentinel
-reservation. It translates each of those into events, reads a ``View`` of the
+The shell owns the database connection, child processes, signal handlers,
+the timer, and the sentinel reservation. It translates each of those into
+events, reads a ``View`` of the
 database, calls ``update``, and performs the commands that come back. Any
 command whose result matters becomes another event. Decisions live in
 ``machine.py``; nothing here decides anything.
@@ -160,7 +160,6 @@ class Shell:
             rc = sp.child.poll()
             if rc is None:
                 continue
-            sp.log.close()
             del self.children[pid]
             out.append(ChildExited(pid, rc))
         return out
@@ -201,8 +200,6 @@ class Shell:
                 self._remove_signals()
                 if self.listener:
                     self.listener.close()
-                for sp in self.children.values():
-                    sp.log.close()
 
     def _wait(self, wake: int) -> None:
         """Sleep until the timer, a signal, or a CLI request. Requests are

@@ -8,7 +8,7 @@ from typing import IO
 
 from docopt import DocoptExit, docopt
 
-from backlog import __version__, client, db, format, inputs, paths, script, watch
+from backlog import __version__, client, db, format, inputs, logs, paths, script, watch
 from backlog.model import BySubmission, ByType, Selector, State, Type, now
 
 USAGE = """backlog
@@ -17,7 +17,7 @@ Usage:
     backlog type create [--socket=<path>] [--replace] [--priority=<p>] [-N <k>] [-n <k> | -m] [--venv=<dir>] <name> <requirements>
     backlog type list [--socket=<path>]
     backlog type show [--socket=<path>] <name>
-    backlog task create [--socket=<path>] [--async] [--dry-run] [--null] [-a <file>] [--colsep=<regex>] <type> [--] [<args>...]
+    backlog task create [--socket=<path>] [--async | -f] [--dry-run] [--null] [-a <file>] [--colsep=<regex>] <type> [--] [<args>...]
     backlog task watch [--socket=<path>] (<type> | --submission=<id>)
     backlog task status [--socket=<path>] [--success|--failure|--pending|--in-progress|--cancelled] (<type> | --submission=<id>)
     backlog task clear [--socket=<path>] [--success|--failure|--pending|--cancelled] (<type> | --submission=<id>)
@@ -25,7 +25,7 @@ Usage:
     backlog task resubmit [--socket=<path>] [--batch] <id>...
     backlog task cancel [--socket=<path>] [--pending|--in-progress] (<type> | --submission=<id>)
     backlog task cancel [--socket=<path>] <id>...
-    backlog task logs [--socket=<path>] [--all] <id>
+    backlog task logs [--socket=<path>] [--all] [-f] (<id>... | --submission=<id>)
     backlog submission list [--socket=<path>] [<type>]
     backlog (-h | --help)
     backlog --version
@@ -42,6 +42,7 @@ Options:
     -m                  As many tasks per command line as fit in ARG_MAX.
     --venv=<dir>        Directory containing bin/python for the script.
     --async             Print the submission id and exit instead of watching.
+    -f, --follow        Follow local log files until Ctrl-C; jobs keep running.
     --dry-run           Print the tasks and command lines; write nothing.
     --null              Read NUL-separated arguments.
     -a <file>           Read arguments from <file> instead of stdin.
@@ -192,6 +193,10 @@ def task_create(conn, args, out: IO[str], err: IO[str], stdin: IO[str] | None) -
     if args["--async"]:
         print(sid, file=out)
         return EXIT_OK
+    print(f"submission {sid}, {len(tasks)} {'task' if len(tasks) == 1 else 'tasks'}", file=out, flush=True)
+    if args["--follow"]:
+        return logs.follow(conn, conn.task_ids(BySubmission(sid)), out, err,
+                           label=f"submission {format.short(sid)}", reattach=f"-s {sid}", cancel=f"-s {sid}")
     return watch.run(conn, BySubmission(sid), out, err)
 
 
@@ -272,14 +277,26 @@ def task_cancel(conn, args, out: IO[str], err: IO[str]) -> int:
     return EXIT_REFUSED if bad else EXIT_OK
 
 
-def task_logs(conn, args, out: IO[str]) -> int:
-    (prefix,) = args["<id>"]
-    logs = conn.read_logs(conn.resolve_id("tasks", prefix), bool(args["--all"]))
-    for name, text in logs:
-        if args["--all"]:
-            print(f"==> {name} <==", file=out)
-        out.write(text)
-    out.flush()
+def task_logs(conn, args, out: IO[str], err: IO[str]) -> int:
+    if args["--submission"]:
+        selector = conn.resolve_selector(BySubmission(args["--submission"]))
+        task_ids = conn.task_ids(selector)
+        reattach = cancel = f"-s {selector.id}"
+        label = f"submission {format.short(selector.id)}"
+    else:
+        task_ids = list(dict.fromkeys(conn.resolve_id("tasks", prefix) for prefix in args["<id>"]))
+        reattach = cancel = " ".join(task_ids)
+        label = "tasks " + " ".join(format.short(tid) for tid in task_ids)
+    if not task_ids:
+        raise Refused("no tasks selected")
+    if args["--follow"]:
+        return logs.follow(conn, task_ids, out, err, all=bool(args["--all"]),
+                           label=label, reattach=reattach, cancel=cancel)
+    files = list(dict.fromkeys(path for task_id in task_ids
+                               for path in conn.log_paths(task_id, bool(args["--all"]))))
+    if not files:
+        raise Refused("no log yet")
+    logs.snapshot(files, out, headers=bool(args["--all"]) or len(files) > 1)
     return EXIT_OK
 
 
@@ -335,6 +352,9 @@ def main(argv: list[str] | None = None, out: IO[str] | None = None, err: IO[str]
     except (Refused, db.DbError, client.ServerError) as exc:
         print(f"error: {exc}", file=err)
         return EXIT_REFUSED
+    except OSError as exc:
+        print(f"error: {exc}", file=err)
+        return EXIT_REFUSED
 
 
 def dispatch(conn, args, tail, out, err, stdin) -> int:
@@ -359,7 +379,7 @@ def dispatch(conn, args, tail, out, err, stdin) -> int:
     if args["cancel"]:
         return task_cancel(conn, args, out, err)
     if args["logs"]:
-        return task_logs(conn, args, out)
+        return task_logs(conn, args, out, err)
     raise AssertionError("unreachable")
 
 

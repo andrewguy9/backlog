@@ -150,3 +150,39 @@ def test_usage_error_and_version(home):
     assert run("task", "status", "--venv=x", "t")[0] == 2
     rc, out, _ = run("--version")
     assert rc == 0
+
+
+def test_logs_multiple_ids_and_submission_deduplicate_batch(t, served, dbpath):
+    from backlog import paths
+
+    sid = run("task", "create", "--async", "t", "a", "b")[1].strip()
+    a, b = served.tasks(ByType("t"))
+    path = paths.log_path(dbpath, a.id, "shared")
+    with open(path, "w") as output:
+        output.write("one shared invocation\n")
+    db.try_claim(served.conn, [a, b], 123, path)
+    for selector in ((a.id, b.id), ("-s", sid)):
+        rc, out, err = run("task", "logs", *selector)
+        assert rc == 0, err
+        assert out == "one shared invocation\n"
+
+
+def test_large_local_log_snapshot(t, served, dbpath):
+    from backlog import paths
+
+    run("task", "create", "--async", "t", "a")
+    (task,) = served.tasks(ByType("t"))
+    path = paths.log_path(dbpath, task.id, "large")
+    text = "x" * (16 * 1024 * 1024 + 1)
+    with open(path, "w") as output:
+        output.write(text)
+    db.try_claim(served.conn, [task], 123, path)
+    rc, out, err = run("task", "logs", task.id)
+    assert rc == 0, err
+    assert out == text
+
+
+def test_follow_cannot_be_async(t, served):
+    rc, _, _ = run("task", "create", "--async", "-f", "t", "a")
+    assert rc == 2
+    assert served.tasks(ByType("t")) == []
