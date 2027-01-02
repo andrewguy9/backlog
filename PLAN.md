@@ -84,6 +84,7 @@ backlog/
     machine.py        the daemon's functional core: update(state, view, event) -> (state, commands)
     daemon.py         `backlogd` entry point (docopt) and the imperative shell around machine.update
     runner.py         launch one batch: reservation, popen, log header
+    logs.py           CLI-side log snapshots and multi-file following
     format.py         status table rendering
   deploy/
     backlogd.service       systemd user unit
@@ -122,11 +123,11 @@ one environment variable.
 | data dir | `/var/lib/backlog` if it exists (machine-wide queue), else `$XDG_DATA_HOME/backlog` or `~/.local/share/backlog` | `BACKLOG_HOME` |
 | database | `<data dir>/backlog.db`                   | `--db` on `backlogd`, or `BACKLOG_DB` |
 | lock     | `<database>.lock`                         | derived from the database path |
-| logs     | `<directory of database>/logs/<task id>.<pid>.log` | derived from the database path |
+| logs     | `<directory of database>/logs/<task id>.<run id>.log` | derived from the database path |
 | socket   | `/run/backlog/backlogd.sock` if its directory exists, else `$XDG_RUNTIME_DIR/backlogd.sock`, else `/tmp/backlogd-<uid>.sock` | `--listen` on `backlogd`, `--socket` on `backlog`, or `BACKLOG_SOCKET` |
 
-The database, lock and logs are the daemon's alone (8.0). The CLI knows only
-the socket.
+The database and lock are the daemon's alone (8.0). The CLI needs the socket
+path to discover metadata and log paths, then reads the log files locally.
 
 **Decision:** same per-user default on macOS and Linux. `~/Library/Application Support`
 would be the macOS convention, but one path is easier to document and the
@@ -240,8 +241,8 @@ Notes on the schema:
   `INTEGER PRIMARY KEY AUTOINCREMENT` to rule that out. It still never appears
   in the interface.
 - **`log`** is the path of the task's most recent run's log file, named
-  `<head task id>.<pid>.log`. Every task in a batch records the same path.
-  One run, one file: a resubmitted task gets a new pid and a new file, and
+  `<head task id>.<run id>.log`. Every task in a batch records the same path.
+  One run, one file: a resubmitted task gets a new run id and a new file, and
   the old one stays on disk until the task is cleared.
 - **`exit_code` and `signal`** are separate columns. `Popen.returncode` is
   negative for a signal; the runner splits it into the two columns so status
@@ -561,7 +562,7 @@ def update(state: Machine, view: View, event: Event, now: float) -> tuple[Machin
 | `ReserveAndSpawn(type, batch)` | `runner.launch` (7.5) |
 | `Claim(batch, pid, log_path)` | `db.try_claim` |
 | `Finish(outcomes)` | `db.finish` |
-| `FailPending(batch, code, log_path?, note?)` | write a `<id>.spawn.log` if needed, then `db.fail_pending` |
+| `FailPending(batch, code, log_path?, note?)` | write a fresh run log if needed, then `db.fail_pending` |
 | `Signal(pid, sig)` | `os.killpg` |
 | `Log(msg)` | stderr |
 | `Exit(code)` | leave the loop |
@@ -680,7 +681,6 @@ so this ordering does not occur in practice; the machine handles it anyway.
 @dataclass
 class Spawned:
     child: subprocess.Popen
-    log: IO[bytes]
     log_path: str
 ```
 
@@ -691,13 +691,15 @@ events (7.3). The shell keeps the `Spawned` keyed by pid; the machine's
 
 1. `argv = script.hydrate(type.script, [t.args for t in batch])`.
 2. `base_env = env.for_venv(os.environ, type.venv) if type.venv else dict(os.environ)`.
+   Default `PYTHONUNBUFFERED=1` unless it is explicitly set.
 3. `with Reservation(f"backlog:{batch[0].id}", *constraints.parse(type.requirements)) as r:`
-   - Open the log at a provisional name `<head id>.pending.log` and write
+   - Generate a UUID run id, exclusively create `<head id>.<run id>.log` with
+     mode `0600`, and write
      `shlex.join(argv) + "\n"` as its first line; if `trace`, write the same
      to stderr.
    - `child = r.popen(argv, env=base_env, cwd=batch[0].cwd, stdin=DEVNULL, stdout=log, stderr=STDOUT, process_group=0, preexec_fn=env.pdeathsig)`.
-   - `os.rename` the log to `<head id>.<child.pid>.log`. The child holds the
-     open descriptor, so the rename does not disturb it.
+   - Close the parent's log descriptor after spawning. The child keeps its
+     inherited output descriptors. The log path stays fixed throughout the run.
 4. Leaving the `with` closes the daemon's copy of the lease. The child's
    inherited copy keeps the reservation alive until it exits.
 5. Return the `Spawned`.
@@ -715,9 +717,9 @@ Details of the `popen` call:
   of the venv variables, so `CUDA_VISIBLE_DEVICES` wins over anything in the
   daemon's environment.
 
-Log naming by pid is what makes retries legible: a task that failed, was
+Log naming by run id is what makes retries legible: a task that failed, was
 resubmitted, and failed again has two files, and `task logs --all` shows
-both.
+both. Failed launches also get fresh files. Existing pid-named logs remain readable.
 
 The exit code is the only signal the daemon reads from a worker, and for a
 batch it is the only one there is. The README states the contract (a
@@ -742,8 +744,8 @@ current rows for that batch:
 3. Command `Finish(outcomes)`: one transaction, with `finished_at` and
    `pid NULL`. A member whose row is no longer `in_progress` (cleared under
    us) is skipped.
-4. The shell closes the log. Nothing to release: the child's exit already
-   closed the last lease copy.
+4. Drop the child record. The parent's log descriptor was closed at spawn;
+   the child's exit closes its output descriptors and the last lease copy.
 
 **Restart detection.** The README makes a `reserved` restart fatal, because
 after one the daemon's ledger is empty while our children still occupy
@@ -804,8 +806,10 @@ database on every view.
 ### 8.0 The CLI is a client
 
 The CLI never opens the database. It connects to `backlogd`'s Unix socket and
-every command is a request; the daemon does the sqlite work and the log file
-reads on its behalf. Three reasons, in order of weight:
+commands use requests for database operations and log-path discovery. The
+daemon does the sqlite work; the CLI reads output files locally. The CLI must
+run on the same host with permission to read the logs. Three reasons for
+keeping database access in the daemon, in order of weight:
 
 1. **Identity is a kernel fact.** The daemon reads the caller's uid with
    `SO_PEERCRED` (Linux) or `LOCAL_PEERCRED` (macOS) from the accepted
@@ -813,8 +817,9 @@ reads on its behalf. Three reasons, in order of weight:
    passwd database by the daemon. The CLI cannot send a uid; the method does
    not take one. Self-reported identity is wrong for accounting and for any
    future per-user execution scheme, and this removes it entirely.
-2. **One writer.** Nothing but the daemon touches the database or the logs,
-   so they are `0700`/`0600` under the daemon's account and there is no
+2. **One database writer.** Only the daemon opens the database; children
+   write their inherited log descriptors and CLIs open logs for reading.
+   Directories remain `0700` and files `0600` under the daemon's account, with no
    shared-sqlite permission story (WAL readers need write access to `-shm`,
    group-writable files, umask coordination) to get right.
 3. **A missing daemon is an error, not a hang.** `backlog` exits 3 with
@@ -823,11 +828,14 @@ reads on its behalf. Three reasons, in order of weight:
 
 **Interface** (`store.Store`): the CLI and the watcher are written against a
 small set of methods (`get_type`, `put_type`, `create_submission`, `tasks`,
-`cancel`, `clear`, `resubmit`, `read_logs`, ...). `store.LocalStore`
+`cancel`, `clear`, `resubmit`, `log_paths`, ...). `store.LocalStore`
 implements them on the daemon side over `db` and the logs directory;
 `client.Client` implements them over the socket by forwarding the method name
 and arguments. `create_submission` on `LocalStore` takes the uid from the
 connection, so a client calling it with `uid=` gets a `TypeError` back.
+`log_paths(task_id, all=False)` returns absolute paths, or an empty list
+before a log exists. `read_logs` remains available for older clients; new
+clients copy files locally, avoiding the RPC message-size limit for output.
 
 **Wire format** (`protocol.py`): newline-delimited JSON over a stream socket.
 Request `{"id", "v", "method", "args", "kwargs"}`, response `{"id", "result"}`
@@ -885,7 +893,7 @@ Usage:
     backlog type create [--replace] [--priority=<p>] [-N <k>] [-n <k> | -m] [--venv=<dir>] <name> <requirements>
     backlog type list
     backlog type show <name>
-    backlog task create [--async] [--dry-run] [--null] [-a <file>] [--colsep=<regex>] <type> [--] [<args>...]
+    backlog task create [--async | -f] [--dry-run] [--null] [-a <file>] [--colsep=<regex>] <type> [--] [<args>...]
     backlog task watch (<type> | --submission=<id>)
     backlog task status [--success|--failure|--pending|--in-progress|--cancelled] (<type> | --submission=<id>)
     backlog task clear  [--success|--failure|--pending|--cancelled] (<type> | --submission=<id>)
@@ -893,7 +901,7 @@ Usage:
     backlog task resubmit [--batch] <id>...
     backlog task cancel [--pending|--in-progress] (<type> | --submission=<id>)
     backlog task cancel <id>...
-    backlog task logs [--all] <id>
+    backlog task logs [--all] [-f] (<id>... | --submission=<id>)
     backlog submission list [<type>]
     backlog (-h | --help)
     backlog --version
@@ -1060,6 +1068,18 @@ Resolve the id and copy the file in its `log` column to stdout. With
 `==> <name> <==` header, so every run of a task is visible. A task that has
 never run has no log: print `no log yet` and exit 1.
 
+Multiple ids or `--submission` select several tasks; read each shared batch
+path once. Snapshots and following read files directly in bounded chunks.
+`-f`/`--follow` replays existing output and follows writes until Ctrl-C,
+including after jobs finish, like `tail -f`. A local loop adds paths as
+pending tasks launch. Pending retries ignore the previous retained log until
+a new run exists. Each task then stays pinned to that run, and no further
+daemon requests are needed once all paths are resolved. Each file has its
+own incremental UTF-8 decoder and filename headers identify sources.
+Ctrl-C closes the viewer's descriptors, prints reattach/cancel commands,
+and returns 130. `task create -f` prints its submission id and follows all
+of its tasks through this same reader; `--async` and `-f` are exclusive.
+
 **`submission list`**
 
 One query: `submissions` left-joined to `tasks`, grouped by submission,
@@ -1088,7 +1108,7 @@ prefix length is 4 to avoid accidental matches on a single character.
 | 2    | usage error (docopt) |
 | 3    | `backlogd` is not running, or its socket is not reachable |
 | 0..253, 254 | `task create` (without `--async`) and `task watch`: number of failed tasks, 254 meaning more than 253. parallel's convention. |
-| 130  | `task create` or `task watch` detached by `Ctrl-C` |
+| 130  | `task create`, `task watch`, or `task logs -f` detached by `Ctrl-C` |
 
 The two ranges overlap at 1, 2, and 3. A `task create` that fails before
 submitting anything exits 1, 2, or 3 and prints why to stderr; one that

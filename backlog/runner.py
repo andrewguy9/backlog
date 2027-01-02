@@ -6,6 +6,7 @@ import os
 import shlex
 import subprocess
 import sys
+import uuid
 from dataclasses import dataclass
 from typing import IO
 
@@ -16,7 +17,6 @@ from backlog.model import Task, Type
 @dataclass
 class Spawned:
     child: subprocess.Popen
-    log: IO[bytes]
     log_path: str
 
 
@@ -26,9 +26,10 @@ class SpawnFailure:
     log_path: str
 
 
-def open_log(dbpath: str, head: Task, tag: str, argv: list[str], note: str | None = None) -> tuple[IO[bytes], str]:
-    path = paths.log_path(dbpath, head.id, tag)
-    f = open(path, "wb")
+def open_log(dbpath: str, head: Task, argv: list[str], note: str | None = None) -> tuple[IO[bytes], str]:
+    path = paths.log_path(dbpath, head.id, uuid.uuid4().hex)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    f = os.fdopen(fd, "wb")
     if argv:
         f.write((shlex.join(argv) + "\n").encode("utf-8", "surrogateescape"))
     if note:
@@ -38,8 +39,8 @@ def open_log(dbpath: str, head: Task, tag: str, argv: list[str], note: str | Non
 
 
 def spawn_log(dbpath: str, head: Task, argv: list[str], note: str) -> str:
-    """A ``<id>.spawn.log`` for a batch that never produced a process."""
-    f, path = open_log(dbpath, head, "spawn", argv, note)
+    """A fresh run log, including for a batch that never produced a process."""
+    f, path = open_log(dbpath, head, argv, note)
     f.close()
     return path
 
@@ -56,6 +57,7 @@ def launch(
     head = batch[0]
     argv = script.hydrate(script.parse_script(t.script), [x.args for x in batch])
     base_env = dict(os.environ if environ is None else environ)
+    base_env.setdefault("PYTHONUNBUFFERED", "1")
     if t.venv:
         base_env = env.for_venv(base_env, t.venv)
     try:
@@ -66,32 +68,29 @@ def launch(
         return SpawnFailure(126, spawn_log(dbpath, head, argv, f"working directory does not exist: {head.cwd}"))
 
     with sdk.Reservation(f"backlog:{head.id}", *wanted, socket_path=socket_path) as lease:
-        log, provisional = open_log(dbpath, head, "pending", argv)
-        if trace:
-            print(shlex.join(argv), file=err, flush=True)
-        try:
-            child = lease.popen(
-                argv, env=base_env, cwd=head.cwd, stdin=subprocess.DEVNULL, stdout=log,
-                stderr=subprocess.STDOUT, process_group=0, preexec_fn=env.pdeathsig(),
-            )
-        except FileNotFoundError as exc:
-            return _spawn_failed(log, provisional, 127, f"command not found: {exc.filename or argv[0]}")
-        except PermissionError as exc:
-            return _spawn_failed(log, provisional, 126, f"cannot execute: {exc.filename or argv[0]}")
-        except OSError as exc:
-            return _spawn_failed(log, provisional, 126, f"spawn failed: {exc}")
+        log, log_path = open_log(dbpath, head, argv)
+        with log:
+            if trace:
+                print(shlex.join(argv), file=err, flush=True)
+            try:
+                child = lease.popen(
+                    argv, env=base_env, cwd=head.cwd, stdin=subprocess.DEVNULL, stdout=log,
+                    stderr=subprocess.STDOUT, process_group=0, preexec_fn=env.pdeathsig(),
+                )
+            except FileNotFoundError as exc:
+                return _spawn_failed(log, log_path, 127, f"command not found: {exc.filename or argv[0]}")
+            except PermissionError as exc:
+                return _spawn_failed(log, log_path, 126, f"cannot execute: {exc.filename or argv[0]}")
+            except OSError as exc:
+                return _spawn_failed(log, log_path, 126, f"spawn failed: {exc}")
     # The `with` has closed our copy of the lease; the child holds the only one.
-    final = paths.log_path(dbpath, head.id, child.pid)
-    os.rename(provisional, final)
-    return Spawned(child, log, final)
+    # Our log descriptor is closed too. Only the child writes to the file.
+    return Spawned(child, log_path)
 
 
-def _spawn_failed(log: IO[bytes], provisional: str, code: int, note: str) -> SpawnFailure:
+def _spawn_failed(log: IO[bytes], path: str, code: int, note: str) -> SpawnFailure:
     log.write(f"backlogd: {note}\n".encode())
-    log.close()
-    final = provisional.replace(".pending.log", ".spawn.log")
-    os.rename(provisional, final)
-    return SpawnFailure(code, final)
+    return SpawnFailure(code, path)
 
 
 def sentinel(socket_path: str | None = None):

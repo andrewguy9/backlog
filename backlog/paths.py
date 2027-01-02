@@ -35,8 +35,9 @@ def logs_dir(db: str) -> str:
     return os.path.join(os.path.dirname(db), "logs")
 
 
-def log_path(db: str, head_id: str, pid: int | str) -> str:
-    return os.path.join(logs_dir(db), f"{head_id}.{pid}.log")
+def log_path(db: str, head_id: str, run_id: int | str) -> str:
+    """A run's stable path. Legacy pid-named files keep the same shape."""
+    return os.path.join(logs_dir(db), f"{head_id}.{run_id}.log")
 
 
 def socket_path(override: str | None = None) -> str:

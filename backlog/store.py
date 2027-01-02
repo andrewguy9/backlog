@@ -40,6 +40,7 @@ class Store(Protocol):
     def cancel_rows(self, victims: list[Task]) -> tuple[list[Task], list[Task]]: ...
     def cancel(self, selector: Selector, states: Iterable[State] | None) -> tuple[list[Task], list[Task]]: ...
     def read_logs(self, task_id: str, all: bool) -> list[tuple[str, str]]: ...
+    def log_paths(self, task_id: str, all: bool = False) -> list[str]: ...
 
 
 METHODS = frozenset(n for n in Store.__dict__ if not n.startswith("_"))
@@ -102,13 +103,19 @@ class LocalStore:
                 pass
         return victims
 
-    def read_logs(self, task_id, all):
+    def log_paths(self, task_id, all=False):
+        """Return metadata only; local CLIs open the output files themselves."""
         t = db.get_task(self.conn, task_id)
         if t is None:
             raise db.DbError(f"no task {task_id}")
         files = sorted(glob.glob(paths.log_path(self.dbpath, t.id, "*")), key=os.path.getmtime) if all else []
         if t.log and t.log not in files and os.path.exists(t.log):
             files.append(t.log)
+        return [os.path.abspath(p) for p in files]
+
+    def read_logs(self, task_id, all):
+        """Compatibility for older clients. New clients use log_paths."""
+        files = self.log_paths(task_id, all)
         if not files:
             raise db.DbError("no log yet")
         out = []
