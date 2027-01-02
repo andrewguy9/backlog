@@ -148,15 +148,28 @@ frame 120/4821 ...
 With more than one task `-f` is refused with a usage error: interleaving
 several logs is a different tool.
 
-## 3. The status screen
+## 3. The status screen: `backlog top`
 
 ### Why we want it
 
-Every command today answers a question about one recipe or one submission.
-There is no command that answers "what is this machine doing", which is the
-question you ask when you sit down, when something seems stuck, and before
-you decide whether to wait or to pause. BACKLOG.md lists the same gap as "is
-`backlogd` up, which socket, how many running, sentinel healthy".
+The immediate questions are "where has my compute been allocated", "how
+deep are my queues", "how long has my work been waiting", and "how much
+work is finishing successfully". Today that means combining several commands
+by hand. One screen should show the machine's reservations, active work,
+pending queues and recent completion stats together. The primary
+experience is a full-screen terminal UI, like `top`, launched with
+`backlog top`.
+
+The first version is for one account. Group work by recipe; an owner column
+and multi-user policy are unnecessary for this milestone.
+
+**Decision: reservation state first; measured usage later.** The first
+milestone answers how much capacity has been reserved, using `reserved`'s
+reservation state. Actual GPU activity and memory use are a later milestone
+and do not hold up this screen.
+
+The live integration details and runnable mock-rendering harness are in
+[TUI_PLAN.md](TUI_PLAN.md).
 
 ### An example situation
 
@@ -167,47 +180,208 @@ long they had been running, and how much was left meant `task status` twice,
 
 ### Technical feasibility
 
-Small. Everything the screen needs is in the database or in the daemon's own
-state, and one `Store` method, `overview()`, returns it in one round trip:
+Moderate. Queue counts and running tasks are already in the database;
+device capacity and active reservations need a snapshot from `reserved`.
+One `Store` method, `overview()`, returns the combined view:
 
-- Daemon: pid, uid, socket path, start time, paused flag (idea 1).
-- Per recipe: counts by state, from one `GROUP BY type, state`.
-- Running tasks: the `in_progress` rows with `started_at`, pid and arguments,
-  which is what `task watch` already selects.
-- The last few submissions, from `submission list` with a limit.
+- Daemon: pid, socket path, start time, and the latest sentinel check. Show
+  the paused flag when pause/resume (idea 1) is available.
+- Reservations: configured capacity and reserved amounts per device and
+  resource, plus lease identities and labels. Use a structured status
+  interface from `reserved`, adding or extending one if needed, rather than
+  parsing the human-readable `reserve-status` output. Include visible
+  reservations made outside backlog so the totals explain the machine.
+- Allocation details: connect leases to running recipes and batches through
+  their labels or retained launch metadata. The current launch result keeps
+  pid and log path; device and lease metadata need to be exposed to this
+  view. Each lease has a list of device allocations, each with its own
+  resource amounts. Keep unmatched reservation labels visible.
+- Per recipe: priority, pending count, running task count, running process
+  count, and oldest current wait. A batch is one process and one reservation
+  even when it contains many tasks; do not multiply its allocation by its
+  task count.
+- Running work: reservation identity, associated run/batch and task ids,
+  recipe, the full set of selected devices, reservation age, runtime, pid
+  and arguments. A reservation can span multiple devices.
+- Recent completions: successful, failed and cancelled task attempts, success
+  and failure percentages, and completion rates for the selected trailing
+  window, both overall and per recipe. These are job-result statistics and belong in the
+  first milestone; they do not depend on hardware utilization telemetry.
+- Scheduler: the next task, its requirements, and whether the scheduler is
+  paused or waiting for a reservation. Strict priority can hold later work
+  behind a head that does not fit. Report the known state; a specific
+  resource-shortage explanation requires evidence from `reserved`.
 
-Whether `reserved` is reachable is known to the daemon only while it is
-running: a lost `reserved` is fatal and the daemon exits (PLAN 7.6), so when
-`status` gets an answer at all, `reserved` was fine a moment ago. `status`
-says so explicitly rather than leaving it implied.
+Current wait means time since the task most recently became pending. Store
+a `queued_at` timestamp on creation, explicit resubmission and automatic
+requeue; the original `submitted_at` is submission age, not the current
+attempt's waiting time. Existing pending rows can use their submission time
+as an explicitly approximate migration value. Start and completion time
+predictions are deferred.
 
-The CLI side is a formatter and, with `--watch`, a loop that clears the
-screen and redraws every second, in the manner of `watch(1)`. No new
-protocol feature.
+**Recent-results decision:** default to the last 15 minutes, with `w` cycling
+through 15 minutes, 1 hour and 24 hours. Keep a compact summary near the top
+and show `Success %`, `Fail %` and `Tasks/Min` alongside each recipe's queue.
+Raw outcome counts remain in the recent summary and selection details.
+A fast caption queue and a slow upscale queue should
+have separate rates, even when the screen also shows a machine total.
+
+Use explicit units and denominators:
+
+- `Tasks/Min` is successful plus failed task-attempt completions per minute.
+- `Success %` is successes divided by successes plus failures; `Fail %` is
+  failures divided by the same total. Cancelled attempts are shown separately
+  and excluded from the rate and both percentages. If no attempt succeeded
+  or failed, both percentages are `--`, not 100% or 0%.
+- A batch completing 20 task attempts contributes 20 task outcomes and one
+  process completion. Do not call task throughput a process/run rate.
+- Retries count as new attempts when they finish. Resubmitting a failed task
+  must not erase the earlier failure from the recent window.
+
+The current task rows cannot provide stable history: resubmission clears the
+outcome and `finished_at`, and clearing tasks deletes the rows. Add a bounded,
+durable history of task-attempt completion events containing event/attempt
+identity, task id, recipe, run/batch identity where one exists, outcome and
+recorded completion time. Record each event in the same transaction as the
+outcome transition, once per attempt; reopening the TUI must not count it
+again. Retain this history for at least the largest supported window,
+independently of mutable
+task rows. Migration cannot reconstruct already overwritten attempts.
+
+Use one snapshot time for all window boundaries. Divide by the recorded
+duration, not time since the TUI was opened. If only 6 minutes of history are
+available for a 15-minute selection, label `6m recorded of 15m` and use those
+6 minutes as the rate denominator. Persist the history coverage start time
+across daemon restarts. With complete coverage and no completions, throughput
+is zero; with unavailable history, show unknown.
+
+**Device capacity grid:** rows are devices and columns are resource names as
+`reserved` configures them. The vocabulary is open and differs by device: every
+device has `ram` in MiB, a GPU adds `sms` and the CPU adds `threads`. All
+resources stay visible together; there is no resource tab or selector. Each
+cell contains the reserved amount over capacity and one proportional bar; a
+device that does not have a column's resource shows `n/a`.
+
+**Active reservation table:** one row is one reservation, with Reservation,
+Work and Elapsed columns. Elapsed is the time the lease has been held.
+Selecting a reservation highlights its precise share in every affected
+device/resource bar above. A reservation spanning GPU 0 and GPU 1 highlights
+both rows; on a shared device, only that reservation's allocation is
+highlighted. The primary table does not need a Devices column. Exact device
+identities and allocation amounts remain available in details.
+
+Use a clearly labelled selection accent, such as amber with hatching, for
+the selected reservation's portions; other reserved portions remain blue,
+and unreserved capacity remains black. Selection is separate from usage
+state. Keep segment ordering and bar totals fixed when the selection changes.
+Show the selected reservation's identity beside the bar legend. Match the
+selection by stable lease identity across refreshes; if that reservation
+finishes, clear its highlight rather than moving it to an unrelated row.
+
+Details also show the associated run and tasks. A reservation spanning two
+devices remains one reservation row without multiplying its associated run
+or task counts; each allocation contributes to its own device's capacity
+bar. Device count, reservation count, run count and task count are distinct.
+
+**First-milestone colors:** blue is reserved, with the selection accent above
+for a selected reservation, and black is unreserved. These fills make no
+claim about actual use. Normalize each bar to that device's
+configured capacity for that resource. Unknown or unavailable reservation
+data is labelled unknown, never drawn as zero reserved. Keep the snapshot
+time visible.
+
+**Later usage milestone:** retain the same grid and use the agreed four
+states: green for reserved and used, red for used but unreserved, blue for
+reserved and unused, black for unused and unreserved. Stack green, then red
+and blue, then black. Red and blue can coexist. Determining these overlaps
+requires usage attribution to reservations; aggregate totals alone are not
+enough. Compute also needs a usage measure comparable with the reservation
+budget before this can be presented as a measured partition.
+
+**TUI decision:** `backlog top` refreshes in place every second and keeps the
+machine summary, recent-results summary and reservation grid at the top.
+Queue summaries and running work are visible underneath on the same screen.
+An **Up next** table shows pending inputs in priority/FIFO task order, with
+wait times and submission identities. A **Progress** table shows done/total,
+percentage and a bar, with `g` switching between recipes and submissions.
+Done includes successes, failures and cancellations among retained task rows;
+retrying reopens a task and clearing removes it from these totals. Recent
+attempt rates retain their separate windowed meaning. Task and submission
+previews are bounded and labelled; queue and recipe totals remain complete.
+Resources remain columns in the device grid; active reservations use the
+separate table described above. Selection, keyboard focus and sorting survive
+refreshes; a refresh does not jump the cursor or reset the current view.
+
+The first milestone supports inspection:
+
+- `Tab` moves keyboard focus between progress, up next and active reservations.
+- `g` switches progress between recipes and individual submissions, preserving
+  each group's selection.
+- Arrow keys move the selection; `s` cycles relevant sort orders. Queues
+  support priority, depth and oldest wait; reservations support elapsed age.
+  Moving the reservation selection updates the linked budget-bar highlights.
+- `w` changes the recent-results window for the summary and all per-recipe
+  statistics together.
+- `Enter` shows read-only details for the selected recipe or run, including
+  requirements, reservation/device associations, arguments and task ids as
+  applicable. Closing details returns to the same selection.
+- `?` shows help. `q` or `Ctrl-C` exits the TUI and leaves jobs running.
+
+Resize the layout with the terminal, keeping resource columns together and
+using the available table area for scrolling long queues and running lists.
+Show when the last snapshot was taken. On a connection loss after startup,
+retain the last frame with a disconnected/stale label while retrying. Restore
+the terminal when exiting. Pause, cancel and other job mutations are separate
+features; this milestone needs only the observation commands above.
+
+`backlog status` remains a one-shot text report for a quick check, piping or
+logging. Both commands consume the same `overview()` snapshot, with the
+terminal input and rendering layer separate from the scheduler. A full list
+of historical tasks and recent submissions stays secondary to this compact
+view of active work and recent outcomes.
 
 ### User experience examples
 
 ```
-$ backlog status
-backlogd pid 41812, uid 1000, up 2d 4h, ~/.backlog/backlogd.sock, reserved ok
-2 running, 143 pending, 611 done, 3 failed
+$ backlog top
+backlogd pid 41812, up 2d 4h, ~/.backlog/backlogd.sock
+reservation snapshot: 1s ago
+2 running processes (3 tasks), 143 pending; oldest wait 3h 12m
+last 15m: 58 succeeded, 3 failed, 2 cancelled
+Success: 95.1%  Fail: 4.9%  Tasks/Min: 4.07
 
-recipe        running  pending  success  failure
-csp_qwen            1      140      598        2
-upscale_1080        1        3       13        1
+device  ram reserved                 sms reserved       threads reserved
+cuda0   [@@@@@@@@@.] 47104/49152MiB   [@@@@@@@@..] 84/100  n/a
+cuda1   [@@@@@@@@@.] 47104/49152MiB   [@@@@@@@@..] 84/100  n/a
+cuda2   [#####.....] 22528/49152MiB   [########..] 75/100  n/a
+cuda3   [..........]     0/49152MiB   [..........]  0/100  n/a
+cpu     [##........] 16384/65536MiB   n/a                  [##........] 8/32
+selected rsv-a1: @ selected reservation, # other reserved, . unreserved
 
-running
-  885f5197  upscale_1080  bhd2/BHD002-7.mp4           1h 12m  pid 48110
-  7c0d41aa  csp_qwen      ep03.json cast.json ...        4m  pid 48233
+recipe        pri  runs  pending  oldest wait  success %  fail %  tasks/min
+upscale_1080   10     1        3       3h 12m      66.7%   33.3%       0.20
+csp_qwen        0     1      140       2h 40m      96.6%    3.4%       3.87
 
-recent submissions
-  9b1e2c7d  upscale_1080   4 tasks  3h ago   1 running, 3 pending
-  3f8a0b12  csp_qwen     200 tasks  1d ago   1 running, 140 pending
+active reservations
+  reservation  work                  elapsed
+> rsv-a1       upscale_1080           1h 12m
+  rsv-shell    direct reserve           12m
+  rsv-b2       csp_qwen (2 tasks)         4m
+
+Tab focus  arrows select  s sort  w window  Enter details  ? help  q quit
 ```
 
-`backlog status --watch` redraws the same screen each second. When the daemon
-is not running the first line says so and the exit code is 3, as for every
-other command.
+The example uses `@` for the selected reservation, `#` for other reserved
+capacity and `.` for unreserved capacity. The color rendering uses an amber
+selection accent, blue and black. The `sms` capacity of 100 is an
+illustrative configured budget, not measured GPU activity; `ram` is the MiB
+figure from the `reserved` config.
+Recent outcome counts and rates use the same window and include retry
+attempts; the two cancelled attempts are separate from the 61 completions.
+
+`backlog top` runs until detached. `backlog status` prints the same core
+information once. If the daemon is unavailable at startup, either command
+reports that and exits 3, as for every other command.
 
 ## 4. Interactive work through the coordinator: `backlog reserve`
 
@@ -289,7 +463,7 @@ GPU 0: ... (UUID: GPU-8999ca79-...)
 released; queue resumes
 ```
 
-Scripts work the same way: `backlog reserve type=cuda,ram=46000,compute=84
+Scripts work the same way: `backlog reserve type=cuda,ram=46000,sms=84
 -- ./upscale.sh 1080 in.mp4 out.mp4`. The exit code of `backlog reserve` is
 the command's. While a hold waits, `status` shows it at the top of the queue
 as `hold  type=cuda,ram=20000  waiting 3m  (bash, pid 50112)`.
@@ -350,10 +524,10 @@ race on exit codes, is not worth the saved minute.
 ### User experience examples
 
 ```
-$ backlog recipe create --preemptible upscale_1080 type=cuda,ram=46000,compute=84 -- ./upscale.sh 1080 {1} {1.}_1080.mp4
+$ backlog recipe create --preemptible upscale_1080 type=cuda,ram=46000,sms=84 -- ./upscale.sh 1080 {1} {1.}_1080.mp4
 $ backlog task create --async upscale_1080 bhd2/*.mp4
 submission 9b1e2c7d, 12 tasks
-$ backlog recipe create --priority 10 csp_qwen_urgent type=cuda,ram=10000,compute=50 -- csp --actors {1} --characters {2} --character-assigner {3} {4}
+$ backlog recipe create --priority 10 csp_qwen_urgent type=cuda,ram=10000,sms=50 -- csp --actors {1} --characters {2} --character-assigner {3} {4}
 $ backlog task create csp_qwen_urgent ep04.json cast.json assign.json out/
 [1/1]  2d7a91c0  ep04.json ...  success
 1 succeeded, 0 failed
@@ -406,10 +580,10 @@ history is what makes it cheap.
 ### User experience examples
 
 ```
-$ backlog recipe create upscale_1080 type=cuda,ram=46000,compute=84 -- ./upscale.sh 1080 {1} {1.}_1080.mp4
+$ backlog recipe create upscale_1080 type=cuda,ram=46000,sms=84 -- ./upscale.sh 1080 {1} {1.}_1080.mp4
 $ backlog recipe list
-csp_qwen      type=cuda,ram=10000,compute=50  N=4  csp --actors {1} --characters {2} --character-assigner {3} {4}
-upscale_1080  type=cuda,ram=46000,compute=84  N=1  ./upscale.sh 1080 {1} {1.}_1080.mp4
+csp_qwen      type=cuda,ram=10000,sms=50  N=4  csp --actors {1} --characters {2} --character-assigner {3} {4}
+upscale_1080  type=cuda,ram=46000,sms=84  N=1  ./upscale.sh 1080 {1} {1.}_1080.mp4
 $ backlog task create upscale_1080 bhd2/BHD002-1.mp4
 ```
 
@@ -563,16 +737,16 @@ week of use with named placeholders alone will tell.
 
 ```
 $ backlog recipe create --description "Upscale one video to 1080p; writes <video>_1080.mp4 beside it" \
-    upscale_1080 type=cuda,ram=46000,compute=84 -- ./upscale.sh 1080 {video} {video.}_1080.mp4
+    upscale_1080 type=cuda,ram=46000,sms=84 -- ./upscale.sh 1080 {video} {video.}_1080.mp4
 $ backlog recipe show upscale_1080
 upscale_1080 <video>
   Upscale one video to 1080p; writes <video>_1080.mp4 beside it
-  requires  type=cuda,ram=46000,compute=84
+  requires  type=cuda,ram=46000,sms=84
   runs      ./upscale.sh 1080 {video} {video.}_1080.mp4
 $ upscale_1080 --help
 usage: upscale_1080 <video>...
 Upscale one video to 1080p; writes <video>_1080.mp4 beside it
-requires type=cuda,ram=46000,compute=84; runs ./upscale.sh 1080 {video} {video.}_1080.mp4
+requires type=cuda,ram=46000,sms=84; runs ./upscale.sh 1080 {video} {video.}_1080.mp4
 $ upscale_1080 bhd2/*.mp4
 submission 9b1e2c7d, 12 tasks
 [1/12]  885f5197  bhd2/BHD002-1.mp4  success

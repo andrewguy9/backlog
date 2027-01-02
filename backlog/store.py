@@ -40,6 +40,7 @@ class Store(Protocol):
     def cancel_rows(self, victims: list[Task]) -> tuple[list[Task], list[Task]]: ...
     def cancel(self, selector: Selector, states: Iterable[State] | None) -> tuple[list[Task], list[Task]]: ...
     def read_logs(self, task_id: str, all: bool) -> list[tuple[str, str]]: ...
+    def overview(self) -> dict: ...
 
 
 METHODS = frozenset(n for n in Store.__dict__ if not n.startswith("_"))
@@ -55,13 +56,19 @@ def username(uid: int) -> str:
 class LocalStore:
     """The daemon's view. `uid` is who the current request came from."""
 
-    def __init__(self, conn, dbpath: str, uid: int | None = None) -> None:
+    def __init__(self, conn, dbpath: str, uid: int | None = None, *, overview_provider=None) -> None:
         self.conn = conn
         self.dbpath = dbpath
         self.uid = os.getuid() if uid is None else uid
+        self.overview_provider = overview_provider
 
     def as_user(self, uid: int) -> "LocalStore":
-        return LocalStore(self.conn, self.dbpath, uid)
+        return LocalStore(self.conn, self.dbpath, uid, overview_provider=self.overview_provider)
+
+    def overview(self):
+        if self.overview_provider is None:
+            raise db.DbError("overview is unavailable; restart backlogd with the updated version")
+        return self.overview_provider()
 
     # -- plain delegations
     def get_type(self, name): return db.get_type(self.conn, name)

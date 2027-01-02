@@ -41,6 +41,76 @@ parallel's mechanics do not apply, the equivalent lives elsewhere: `-j`,
 
 The [command reference](#command-reference) explains each option.
 
+## Terminal overview
+
+`backlog top` shows live device reservations, running batches, queue depths,
+oldest wait times and recent task outcomes. It refreshes once a second.
+Select a reservation to highlight its share of each device's resources; press `w` to cycle the 15-minute, 1-hour and 24-hour windows.
+
+The **Up next** table lists pending task inputs in priority/FIFO order,
+with their priority, wait time and submission. The **Progress** table shows
+done/total tasks, a percentage and a progress bar per recipe, beside the
+inputs of the tasks now running under it. Press `g` to switch to individual
+submissions, or start with `--group submissions`; each submission row previews
+its task inputs, running first, then pending, then finished, so alike
+submissions can be told apart. Previews end in `...` when clipped; Enter shows
+the whole preview. The bar widens with the terminal.
+Tab cycles progress, up next and active reservations; arrows select and
+Enter opens details. Larger terminals show more rows; all three tables fit
+at 80×24 with four devices.
+The focused table has a filled heading and its current row is yellow with
+a `>` cursor. Other tables remember their selections with dim `.` markers.
+Active reservations identify their running work as `recipe: task inputs`,
+including the inputs of every task in a batch, up to the preview limit.
+Long labels end in `...`; Enter shows the preview and full command.
+
+Progress counts retained task rows: successful, failed and cancelled tasks
+are done. Resubmitting reopens a task, and clearing removes it from the
+progress denominator. Recent outcome rates still count completed attempts,
+including earlier failures on retries. The queue preview includes the first
+100 pending tasks; submission progress includes up to 100 submissions, with
+active work first. Preview limits are labelled; recipe and queue totals
+include all tasks. Pending tasks may be combined into one invocation by
+batching, so the queue is an ordered task list rather than a run forecast.
+
+```sh
+backlog top
+backlog top --socket /run/backlog/backlogd.sock
+backlog top --format text
+backlog top --group submissions
+```
+
+After installing this update, restart `backlogd` with your usual service or
+launch command before opening the live screen. The daemon automatically
+migrates its database to schema 3; older daemon versions cannot open that
+schema. Outcome history starts at the migration and survives retries,
+clearing tasks and daemon restarts. Existing pending tasks have unknown wait
+times until they are requeued. Percentages exclude cancellations; Tasks/Min
+counts successful and failed task attempts over the actual recorded window.
+
+The device grid reports reserved capacity. Measured resource use is deferred.
+Its columns are the resource names from the `reserved` config: every device
+has `ram` in MiB, a GPU also has `sms` (streaming multiprocessors) and the CPU
+has `threads`. A device without a column's resource shows `n/a`. Requirements
+use the same names, so `type=cuda,sms=20` and `type=cpu,threads=4` both work.
+Reservation sampling happens outside scheduling; stale reservation data is
+labelled with its own age. A daemon disconnect keeps the last screen visible
+while reconnecting. An unavailable daemon on startup exits with status 3;
+`--timeout` controls the snapshot deadline (default 0.75 seconds).
+
+For reproducible testing, an explicit mock snapshot or replay uses the same
+renderer and update loop without contacting the daemon:
+
+```sh
+backlog top --mock tests/fixtures/tui/replay.json --select rsv-a1 --loop
+```
+
+For a single off-screen frame, add `--format text`
+or `--format svg`. Run `backlog top --help` for the options. From a source
+checkout, `python3 -m backlog top ...` invokes the same CLI without needing
+to reinstall the console script. See [TUI_PLAN.md](TUI_PLAN.md) for the
+implementation outline and mock fixtures.
+
 ## Example
 
 Say I have a hundred audio files I want to transcribe:
@@ -62,7 +132,7 @@ first create a type. A type needs a name, the resources required to run one
 invocation of it, and the script that runs it.
 
 ```
-backlog type create transcribe type=cuda,ram=10000,compute=20 -- whisper {} --output_format txt
+backlog type create transcribe type=cuda,ram=10000,sms=20 -- whisper {} --output_format txt
 ```
 
 The type name is `transcribe`. The requirements are written in the
@@ -315,7 +385,7 @@ packs as many tasks as fit under the system's `ARG_MAX`. The default is one
 task per invocation. The script uses `{}` for the combined arguments:
 
 ```
-backlog type create -n 8 transcribe type=cuda,ram=10000,compute=20 -- whisper {} --output_format txt
+backlog type create -n 8 transcribe type=cuda,ram=10000,sms=20 -- whisper {} --output_format txt
 ```
 
 With a hundred pending tasks this runs `whisper audio/1.wav ... audio/8.wav
@@ -428,7 +498,7 @@ backlog type create [--replace] [--priority=<priority>] [-N <k>] [-n <k> | -m] [
 | Option / argument         | Meaning |
 |---------------------------|---------|
 | `<name>`                  | Name of the type. Tasks refer to it. |
-| `<requirements>`          | Hardware one invocation needs, in the `reserved` constraint DSL, for example `type=cuda,ram=10000,compute=20`. |
+| `<requirements>`          | Hardware one invocation needs, in the `reserved` constraint DSL, for example `type=cuda,ram=10000,sms=20`. |
 | `-- <script>`             | The command and arguments to run. Everything after `--` is kept verbatim as an argument list. See [Scripts and placeholders](#scripts-and-placeholders). |
 | `--replace`               | Overwrite an existing type of the same name. Without it, a duplicate name is an error. Pending tasks pick up the new definition. |
 | `--priority=<priority>`   | Integer, higher runs first. Default 0. Ties run in submission order. |
